@@ -128,26 +128,19 @@ async function removeSession(session) {
   }
 }
 
-// 回写卡片状态到 MySQL，并可选保存一条成功回执气泡
-async function syncDraftStatus(status, receiptContent = null) {
-  if (!pendingMessageId.value) return
-  try {
-    await request.put(`/api/ai/messages/${pendingMessageId.value}/draft-status`, {
-      status,
-      receipt_content: receiptContent
-    })
-  } catch {
-    // 不阻塞主业务提示
-  } finally {
-    pendingMessageId.value = null
-  }
-}
-
 async function dismissDraft() {
   if (isBusy()) return
-  pendingReservation.value = null
-  pendingCancellation.value = null
-  await syncDraftStatus('cancelled')
+  const msgId = pendingMessageId.value
+  try {
+    if (msgId) {
+      await request.post(`/api/ai/messages/${msgId}/dismiss-draft`)
+    }
+    pendingReservation.value = null
+    pendingCancellation.value = null
+    pendingMessageId.value = null
+  } catch (error) {
+    ElMessage.error(error.message || '取消草稿失败')
+  }
 }
 
 function handleStreamEvent(event, assistantMessage) {
@@ -177,21 +170,21 @@ function handleStreamEvent(event, assistantMessage) {
 }
 
 async function confirmCancellation() {
-  if (!pendingCancellation.value || isBusy()) return
-  const draft = pendingCancellation.value
+  if (!pendingCancellation.value || !pendingMessageId.value || isBusy()) return
+  const msgId = pendingMessageId.value
   submittingCancellation.value = true
   try {
-    const result = await request.put(`/api/reservation/${draft.reservation_id}/cancel`)
+    // 由后端单事务执行真实取消、生成权威回执并落盘 Outbox 同步 Agent 记忆
+    const result = await request.post(`/api/ai/messages/${msgId}/confirm-draft`)
     pendingCancellation.value = null
-    const receipt =
-      `预约编号：${draft.reservation_id} 已取消。\n` +
-      `实验室：${draft.lab_name}\n` +
-      (draft.equipment_name ? `设备：${draft.equipment_name}\n` : '') +
-      `日期：${draft.date}\n` +
-      `时段：${draft.start_time} 至 ${draft.end_time}\n` +
-      '状态：已取消。可以到“我的预约”中查看。'
-    chatMessages.value.push({ role: 'assistant', content: receipt })
-    await syncDraftStatus('confirmed', receipt)
+    pendingMessageId.value = null
+    if (result.data?.receipt) {
+      chatMessages.value.push({
+        id: result.data.receiptMessageId || undefined,
+        role: 'assistant',
+        content: result.data.receipt
+      })
+    }
     ElMessage.success(result.message)
   } catch (error) {
     ElMessage.error(error.message)
@@ -201,35 +194,21 @@ async function confirmCancellation() {
 }
 
 async function confirmReservation() {
-  if (!pendingReservation.value || isBusy()) return
-  const draft = pendingReservation.value
+  if (!pendingReservation.value || !pendingMessageId.value || isBusy()) return
+  const msgId = pendingMessageId.value
   submittingReservation.value = true
   try {
-    const headers = pendingMessageId.value
-      ? { 'Idempotency-Key': `ai_msg_${pendingMessageId.value}` }
-      : {}
-    const result = await request.post(
-      '/api/reservation',
-      {
-        lab_id: draft.lab_id,
-        equipment_id: draft.equipment_id,
-        date: draft.date,
-        start_time: draft.start_time,
-        end_time: draft.end_time,
-        remark: draft.remark
-      },
-      { headers }
-    )
+    // 由后端单事务执行校验、行锁建单、幂等绑定、生成权威回执并落盘 Outbox 同步 Agent 记忆
+    const result = await request.post(`/api/ai/messages/${msgId}/confirm-draft`)
     pendingReservation.value = null
-    const receipt =
-      `预约提交成功，预约编号：${result.data.id}。\n` +
-      `实验室：${draft.lab_name}\n` +
-      (draft.equipment_name ? `设备：${draft.equipment_name}\n` : '') +
-      `日期：${draft.date}\n` +
-      `时段：${draft.start_time} 至 ${draft.end_time}\n` +
-      '状态：待审核。可以到“我的预约”中查看。'
-    chatMessages.value.push({ role: 'assistant', content: receipt })
-    await syncDraftStatus('confirmed', receipt)
+    pendingMessageId.value = null
+    if (result.data?.receipt) {
+      chatMessages.value.push({
+        id: result.data.receiptMessageId || undefined,
+        role: 'assistant',
+        content: result.data.receipt
+      })
+    }
     ElMessage.success(result.message)
   } catch (error) {
     ElMessage.error(error.message)

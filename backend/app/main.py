@@ -2,7 +2,7 @@ from app.models.user import User
 from app.models.lab import Lab
 from app.models.equipment import Equipment
 from app.models.reservation import Reservation
-from app.models.ai_session import AiSession, AiMessage
+from app.models.ai_session import AiSession, AiMessage, AiCheckpointOutbox
 from app.database import Base, engine
 from app.api.auth import router as auth_router
 from app.api.user import router as user_router

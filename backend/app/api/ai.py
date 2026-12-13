@@ -2,8 +2,10 @@ import json
 import uuid
 import sys
 from fastapi import APIRouter, Depends
-from sqlalchemy.orm import Session
-from app.models.ai_session import AiSession, AiMessage
+from sqlalchemy.orm import Session, joinedload
+from app.models.ai_session import AiCheckpointOutbox, AiMessage, AiSession
+from app.models.reservation import Reservation, ReservationIdempotency
+from app.services.reservation_service import validate_reservation_rules
 from app.schemas.ai import (
     ChatRequest,
     CreateSessionRequest,
@@ -741,6 +743,9 @@ async def chat(data: ChatRequest, current_user: User = Depends(get_current_user)
         lock = _get_session_lock(session_id)
 
     async def _run():
+        # 若此前有因 Checkpointer 短暂不可用而积压的待同步回执，先补偿写入再执行对话
+        if session_id is not None:
+            await sync_pending_outbox_for_session(session_id)
         try:
             result = await target_graph.ainvoke(graph_input, config=graph_config)
         except GraphRecursionError:
@@ -798,6 +803,10 @@ async def chat_stream(
                 lock = _get_session_lock(session_id)
                 await lock.acquire()
                 acquired = True
+
+            # 对话前自动补偿同步未落盘到 Checkpointer 的权威回执（Outbox 最终一致性）
+            if session_id is not None:
+                await sync_pending_outbox_for_session(session_id)
 
             yield encode_sse({"type": "status", "message": "正在处理..."})
             has_text = False
@@ -1040,6 +1049,381 @@ async def delete_ai_session(
     return Response.success(message="会话已删除")
 
 
+RESERVATION_STATUS_NAMES = {
+    0: "待审核",
+    1: "已通过",
+    2: "已拒绝",
+    3: "已取消",
+}
+
+
+def _format_reservation_receipt(
+    reservation: Reservation,
+    lab_name: str,
+    equipment_name: str | None,
+    *,
+    action: str = "create",
+) -> str:
+    """由后端依据真实数据库记录生成权威业务回执，绝不信任客户端拼接。"""
+    status_name = RESERVATION_STATUS_NAMES.get(reservation.status, "未知状态")
+    if action == "cancel":
+        header = f"预约编号：{reservation.id} 已取消。"
+    elif reservation.status == 0:
+        header = f"预约提交成功，预约编号：{reservation.id}。"
+    else:
+        header = f"预约编号：{reservation.id} 已提交，当前最新状态为：{status_name}。"
+
+    lines = [
+        header,
+        f"实验室：{lab_name}",
+    ]
+    if equipment_name:
+        lines.append(f"设备：{equipment_name}")
+    lines.extend(
+        [
+            f"日期：{reservation.date}",
+            f"时段：{reservation.start_time} 至 {reservation.end_time}",
+            f"状态：{status_name}。可以到“我的预约”中查看。",
+        ]
+    )
+    return "\n".join(lines)
+
+
+async def sync_pending_outbox_for_session(session_id: int) -> dict:
+    """将 MySQL 事务发件箱（Outbox）中未同步的权威回执按序补写到 LangGraph Checkpointer。"""
+    with SessionLocal() as db:
+        pending_rows = (
+            db.query(AiCheckpointOutbox)
+            .filter(
+                AiCheckpointOutbox.session_id == session_id,
+                AiCheckpointOutbox.synced == 0,
+            )
+            .order_by(AiCheckpointOutbox.id.asc())
+            .all()
+        )
+        items = [(row.id, row.thread_id, row.content) for row in pending_rows]
+
+    if not items:
+        return {"synced": 0, "pending": 0}
+    if _persistent_graph is None:
+        return {"synced": 0, "pending": len(items)}
+
+    synced_count = 0
+    for outbox_id, thread_id, content in items:
+        try:
+            await _persistent_graph.aupdate_state(
+                {"configurable": {"thread_id": thread_id}},
+                {"messages": [AIMessage(content=content)]},
+            )
+        except Exception:
+            logger.exception(
+                "Outbox 同步 Checkpointer 失败，待后续自动补偿: outbox_id=%s, thread_id=%s",
+                outbox_id,
+                thread_id,
+            )
+            break
+
+        with SessionLocal() as db:
+            row = db.get(AiCheckpointOutbox, outbox_id)
+            if row is not None and row.synced == 0:
+                row.synced = 1
+                db.commit()
+        synced_count += 1
+
+    return {"synced": synced_count, "pending": len(items) - synced_count}
+
+
+def _build_confirmed_response_from_outbox(
+    db: Session,
+    outbox: AiCheckpointOutbox | None,
+    *,
+    idempotent: bool,
+    sync_res: dict,
+) -> dict:
+    """构造确认接口返回数据；若关联预约存在，实时读取最新真实状态返回。"""
+    reservation_info = None
+    receipt = outbox.content if outbox else "该草稿已确认提交。"
+
+    if outbox and outbox.reservation_id is not None:
+        res = (
+            db.query(Reservation)
+            .options(joinedload(Reservation.lab), joinedload(Reservation.equipment))
+            .filter(Reservation.id == outbox.reservation_id)
+            .first()
+        )
+        if res is not None:
+            status_name = RESERVATION_STATUS_NAMES.get(res.status, "未知状态")
+            reservation_info = {
+                "id": res.id,
+                "status": res.status,
+                "statusName": status_name,
+                "date": res.date,
+                "startTime": res.start_time,
+                "endTime": res.end_time,
+            }
+            if idempotent:
+                lab_name = res.lab.name if res.lab else "未知实验室"
+                eq_name = res.equipment.name if res.equipment else None
+                receipt = _format_reservation_receipt(
+                    res,
+                    lab_name,
+                    eq_name,
+                    action="cancel" if res.status == 3 and "已取消" in outbox.content else "create",
+                )
+
+    return {
+        "draftStatus": "confirmed",
+        "idempotent": idempotent,
+        "receipt": receipt,
+        "receiptMessageId": outbox.receipt_message_id if outbox else None,
+        "reservation": reservation_info,
+        "checkpointSynced": sync_res["pending"] == 0,
+    }
+
+
+@router.post("/messages/{message_id}/confirm-draft")
+async def confirm_draft(
+    message_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """权威草稿确认接口：后端单事务完成状态机流转、真实预约/取消执行、权威回执生成与 Outbox 落盘，随后同步 Checkpointer。"""
+    # 1. 事务内行锁读取草稿消息并校验会话归属
+    msg = (
+        db.query(AiMessage)
+        .filter(AiMessage.id == message_id)
+        .with_for_update()
+        .first()
+    )
+    if msg is None:
+        raise BusinessException(code=404, message="消息不存在")
+
+    session = _get_user_session_or_404(db, msg.session_id, current_user.id)
+    res_draft = _parse_json_field(msg.reservation_draft_json, None)
+    can_draft = _parse_json_field(msg.cancellation_draft_json, None)
+    if (res_draft is None and can_draft is None) or msg.draft_status is None:
+        raise BusinessException(code=400, message="该消息不包含待确认草稿")
+
+    # 2. 严格状态机：已放弃不可确认；已确认则幂等返回（不重复写回执/Outbox）
+    if msg.draft_status == "cancelled":
+        raise BusinessException(code=400, message="该草稿已放弃，不能再次确认")
+
+    if msg.draft_status == "confirmed":
+        outbox = (
+            db.query(AiCheckpointOutbox)
+            .filter(AiCheckpointOutbox.source_message_id == msg.id)
+            .first()
+        )
+        session_id = session.id
+        db.commit()  # 释放行锁后再执行异步同步
+        sync_res = await sync_pending_outbox_for_session(session_id)
+        with SessionLocal() as read_db:
+            outbox_fresh = (
+                read_db.query(AiCheckpointOutbox)
+                .filter(AiCheckpointOutbox.source_message_id == message_id)
+                .first()
+            )
+            payload = _build_confirmed_response_from_outbox(
+                read_db, outbox_fresh, idempotent=True, sync_res=sync_res
+            )
+        return Response.success(message="操作已确认（幂等返回）", data=payload)
+
+    # 3. 处于 pending 状态：同事务执行真实业务操作
+    if res_draft is not None:
+        idem_key = f"ai_msg_{msg.id}"
+        existing_idem = (
+            db.query(ReservationIdempotency)
+            .filter(
+                ReservationIdempotency.idempotency_key == idem_key,
+                ReservationIdempotency.user_id == current_user.id,
+            )
+            .first()
+        )
+        if existing_idem is not None:
+            reservation = (
+                db.query(Reservation)
+                .options(joinedload(Reservation.lab), joinedload(Reservation.equipment))
+                .filter(Reservation.id == existing_idem.reservation_id)
+                .first()
+            )
+            if reservation is None:
+                raise BusinessException(code=404, message="原预约记录不存在")
+            lab_name = reservation.lab.name if reservation.lab else res_draft.get("lab_name", "")
+            eq_name = (
+                reservation.equipment.name
+                if reservation.equipment
+                else res_draft.get("equipment_name")
+            )
+        else:
+            checked = validate_reservation_rules(
+                db,
+                lab_id=int(res_draft["lab_id"]),
+                equipment_id=res_draft.get("equipment_id"),
+                reservation_date=str(res_draft["date"]),
+                start_time_str=str(res_draft["start_time"]),
+                end_time_str=str(res_draft["end_time"]),
+                remark=res_draft.get("remark", ""),
+                for_update=True,
+            )
+            reservation = Reservation(
+                user_id=current_user.id,
+                lab_id=checked["lab"].id,
+                equipment_id=res_draft.get("equipment_id"),
+                date=checked["date"],
+                start_time=checked["start_time"],
+                end_time=checked["end_time"],
+                remark=checked["remark"],
+                status=0,
+            )
+            db.add(reservation)
+            db.flush()
+            db.add(
+                ReservationIdempotency(
+                    idempotency_key=idem_key,
+                    user_id=current_user.id,
+                    reservation_id=reservation.id,
+                )
+            )
+            lab_name = checked["lab"].name
+            eq_name = checked["equipment"].name if checked["equipment"] else None
+
+        receipt = _format_reservation_receipt(
+            reservation, lab_name, eq_name, action="create"
+        )
+        success_msg = "预约提交成功，请等待审核"
+    else:
+        target_res_id = int(can_draft["reservation_id"])
+        reservation = (
+            db.query(Reservation)
+            .options(joinedload(Reservation.lab), joinedload(Reservation.equipment))
+            .filter(
+                Reservation.id == target_res_id,
+                Reservation.user_id == current_user.id,
+            )
+            .with_for_update()
+            .first()
+        )
+        if reservation is None:
+            raise BusinessException(code=404, message="未找到属于当前用户的该预约")
+        if reservation.status not in (0, 1):
+            raise BusinessException(code=400, message="只有待审核、已通过的预约可以取消")
+
+        reservation.status = 3
+        lab_name = reservation.lab.name if reservation.lab else can_draft.get("lab_name", "")
+        eq_name = (
+            reservation.equipment.name
+            if reservation.equipment
+            else can_draft.get("equipment_name")
+        )
+        receipt = _format_reservation_receipt(
+            reservation, lab_name, eq_name, action="cancel"
+        )
+        success_msg = "预约已取消"
+
+    # 4. 同事务更新草稿状态、写入唯一权威回执气泡与 Outbox 待同步记录
+    msg.draft_status = "confirmed"
+    receipt_msg = AiMessage(
+        session_id=session.id,
+        role="assistant",
+        content=receipt,
+    )
+    db.add(receipt_msg)
+    db.flush()
+
+    db.add(
+        AiCheckpointOutbox(
+            session_id=session.id,
+            source_message_id=msg.id,
+            thread_id=session.thread_id,
+            reservation_id=reservation.id,
+            receipt_message_id=receipt_msg.id,
+            content=receipt,
+            synced=0,
+        )
+    )
+    session.update_time = datetime.now()
+    session_id = session.id
+    db.commit()
+
+    # 5. 尝试立即同步到 PostgreSQL Checkpointer（失败也会保留 synced=0，下轮对话前自动补偿）
+    sync_res = await sync_pending_outbox_for_session(session_id)
+    with SessionLocal() as read_db:
+        outbox_fresh = (
+            read_db.query(AiCheckpointOutbox)
+            .filter(AiCheckpointOutbox.source_message_id == message_id)
+            .first()
+        )
+        payload = _build_confirmed_response_from_outbox(
+            read_db, outbox_fresh, idempotent=False, sync_res=sync_res
+        )
+
+    return Response.success(message=success_msg, data=payload)
+
+
+@router.post("/messages/{message_id}/dismiss-draft")
+async def dismiss_draft(
+    message_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """权威草稿放弃接口：严格单向状态机（仅 pending -> cancelled），幂等防重并走 Outbox 同步。"""
+    msg = (
+        db.query(AiMessage)
+        .filter(AiMessage.id == message_id)
+        .with_for_update()
+        .first()
+    )
+    if msg is None:
+        raise BusinessException(code=404, message="消息不存在")
+
+    session = _get_user_session_or_404(db, msg.session_id, current_user.id)
+    res_draft = _parse_json_field(msg.reservation_draft_json, None)
+    can_draft = _parse_json_field(msg.cancellation_draft_json, None)
+    if (res_draft is None and can_draft is None) or msg.draft_status is None:
+        raise BusinessException(code=400, message="该消息不包含待确认草稿")
+
+    if msg.draft_status == "confirmed":
+        raise BusinessException(code=400, message="已确认的草稿不能改为已放弃")
+
+    session_id = session.id
+    if msg.draft_status == "cancelled":
+        db.commit()
+        sync_res = await sync_pending_outbox_for_session(session_id)
+        return Response.success(
+            message="草稿已放弃（幂等返回）",
+            data={
+                "draftStatus": "cancelled",
+                "idempotent": True,
+                "checkpointSynced": sync_res["pending"] == 0,
+            },
+        )
+
+    msg.draft_status = "cancelled"
+    db.add(
+        AiCheckpointOutbox(
+            session_id=session.id,
+            source_message_id=msg.id,
+            thread_id=session.thread_id,
+            reservation_id=None,
+            receipt_message_id=None,
+            content="用户已放弃本次待确认操作卡片，未执行提交。",
+            synced=0,
+        )
+    )
+    session.update_time = datetime.now()
+    db.commit()
+
+    sync_res = await sync_pending_outbox_for_session(session_id)
+    return Response.success(
+        message="草稿已放弃",
+        data={
+            "draftStatus": "cancelled",
+            "idempotent": False,
+            "checkpointSynced": sync_res["pending"] == 0,
+        },
+    )
+
+
 @router.put("/messages/{message_id}/draft-status")
 async def update_draft_status(
     message_id: int,
@@ -1047,43 +1431,7 @@ async def update_draft_status(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """更新草稿卡片状态，落盘回执并反向同步至 PostgreSQL LangGraph Checkpointer，消除记忆断层。"""
-    msg = db.get(AiMessage, message_id)
-    if msg is None:
-        raise BusinessException(code=404, message="消息不存在")
-
-    session = _get_user_session_or_404(db, msg.session_id, current_user.id)
-    thread_id = session.thread_id
-    msg.draft_status = data.status
-
-    receipt = data.receipt_content.strip() if data.receipt_content else ""
-    if receipt:
-        db.add(
-            AiMessage(
-                session_id=session.id,
-                role="assistant",
-                content=receipt,
-            )
-        )
-        session.update_time = datetime.now()
-
-    db.commit()
-
-    # 反向同步人工确认结果到 LangGraph Checkpointer，避免用户追问“刚才约成功了吗”出现记忆断层
-    if _persistent_graph is not None:
-        sync_text = receipt or (
-            "用户已取消本次待确认操作卡片，未执行提交。"
-            if data.status == "cancelled"
-            else "用户已确认提交本次待确认操作。"
-        )
-        try:
-            await _persistent_graph.aupdate_state(
-                {"configurable": {"thread_id": thread_id}},
-                {"messages": [AIMessage(content=sync_text)]},
-            )
-        except Exception:
-            logger.exception(
-                "同步确认结果至 LangGraph Checkpointer 失败: thread_id=%s", thread_id
-            )
-
-    return Response.success(message="草稿状态已更新")
+    """兼容旧路由：不再信任客户端传入的 receipt_content，统一转交后端权威 confirm/dismiss 状态机。"""
+    if data.status == "confirmed":
+        return await confirm_draft(message_id=message_id, db=db, current_user=current_user)
+    return await dismiss_draft(message_id=message_id, db=db, current_user=current_user)

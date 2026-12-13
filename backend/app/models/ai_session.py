@@ -1,4 +1,4 @@
-from sqlalchemy import ForeignKey, String, Text
+from sqlalchemy import ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
 from app.models.user import User
@@ -75,3 +75,49 @@ class AiMessage(Base):
     )
 
     session: Mapped[AiSession] = relationship()
+
+
+class AiCheckpointOutbox(Base):
+    __tablename__ = "ai_checkpoint_outbox"
+    __table_args__ = {"comment": "Agent 记忆同步事务发件箱表（Transactional Outbox）"}
+
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("ai_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+        comment="所属会话ID",
+    )
+    source_message_id: Mapped[int] = mapped_column(
+        ForeignKey("ai_messages.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        comment="对应的草稿消息ID（唯一约束保证每张草稿卡片只生成一次权威回执与同步记录）",
+    )
+    thread_id: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        index=True,
+        comment="PostgreSQL LangGraph Checkpointer thread_id",
+    )
+    reservation_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="关联的真实预约ID（用于幂等返回最新真实业务状态）",
+    )
+    receipt_message_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="MySQL ai_messages 中对应的权威回执气泡ID",
+    )
+    content: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        comment="后端权威生成的业务回执文本",
+    )
+    synced: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        index=True,
+        comment="0-待同步至Checkpointer，1-已同步",
+    )
