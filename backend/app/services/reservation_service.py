@@ -1,11 +1,10 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from sqlalchemy.orm import Session
 from app.common.exception import BusinessException
 from app.models.equipment import Equipment
 from app.models.lab import Lab
 from app.models.reservation import Reservation
-
-CHINA_TZ = timezone(timedelta(hours=8))
+from app.utils.time_utils import now_china
 
 
 def validate_reservation_rules(
@@ -61,8 +60,7 @@ def validate_reservation_rules(
     if end_time <= start_time:
         raise BusinessException(code=400, message="结束时间必须晚于开始时间")
 
-    now_cn = datetime.now(CHINA_TZ).replace(tzinfo=None)
-    if datetime.combine(day, start_time) <= now_cn:
+    if datetime.combine(day, start_time) <= now_china():
         raise BusinessException(code=400, message="预约开始时间必须晚于当前时间")
 
     norm_date = day.strftime("%Y-%m-%d")

@@ -11,6 +11,7 @@ from app.models.equipment import Equipment
 from app.models.lab import Lab
 from app.models.reservation import Reservation
 from app.models.user import User
+from app.utils.time_utils import now_china
 
 
 router = APIRouter(prefix="/api/dashboard", tags=["工作台"])
@@ -22,7 +23,7 @@ def get_dashboard(
     db: Session = Depends(get_db),
 ):
     """工作台汇总：管理员查看全局待办，学生只查看自己的预约。"""
-    now = datetime.now()
+    now = now_china()
     is_admin = current_user.role == "admin"
     labs_query = db.query(Lab)
     reservations_query = db.query(Reservation)

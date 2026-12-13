@@ -1,6 +1,7 @@
 from sqlalchemy.orm import sessionmaker, DeclarativeBase, Mapped, mapped_column
 from sqlalchemy import create_engine, DateTime
 from app.config import settings
+from app.utils.time_utils import now_china
 from datetime import datetime
 
 #engine 是 SQLAlchemy 与数据库通信的核心接口
@@ -22,5 +23,5 @@ def get_db():
 #定义公共基类
 class Base(DeclarativeBase):
     id:Mapped[int] = mapped_column(primary_key=True,autoincrement=True,comment="主键ID",sort_order=-1)
-    create_time:Mapped[datetime] = mapped_column(DateTime,default=datetime.now,comment="创建时间",sort_order=1)
-    update_time:Mapped[datetime] = mapped_column(DateTime,default=datetime.now,onupdate=datetime.now,comment="更新时间",sort_order=2)
+    create_time:Mapped[datetime] = mapped_column(DateTime,default=now_china,comment="创建时间",sort_order=1)
+    update_time:Mapped[datetime] = mapped_column(DateTime,default=now_china,onupdate=now_china,comment="更新时间",sort_order=2)

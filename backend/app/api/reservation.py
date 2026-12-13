@@ -11,6 +11,7 @@ from app.models.reservation import Reservation, ReservationIdempotency
 from app.database import get_db, SessionLocal
 from app.dependencies.auth import get_current_user, get_current_admin
 from app.services.reservation_service import validate_reservation_rules
+from app.utils.time_utils import now_china
 from sqlalchemy import or_, and_
 from datetime import datetime
 import asyncio
@@ -301,7 +302,7 @@ def review_reservation(
             raise BusinessException(code=400, message="预约时间数据有误，不能通过审核")
         if end_time <= start_time:
             raise BusinessException(code=400, message="预约时段有误，不能通过审核")
-        if start_datetime <= datetime.now():
+        if start_datetime <= now_china():
             raise BusinessException(code=400, message="预约开始时间已过，不能通过审核")
 
         lab = reservation.lab
@@ -356,8 +357,8 @@ def review_reservation(
 
 
 def expire_pending_reservations():
-    # 取得这次检查的日期和时间
-    now = datetime.now()
+    # 取得这次检查的北京时间日期和时间
+    now = now_china()
     today = now.strftime("%Y-%m-%d")
     current_time = now.strftime("%H:%M")
 
