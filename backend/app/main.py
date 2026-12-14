@@ -2,7 +2,12 @@ from app.models.user import User
 from app.models.lab import Lab
 from app.models.equipment import Equipment
 from app.models.reservation import Reservation, ReservationIdempotency
-from app.models.ai_session import AiSession, AiMessage, AiCheckpointOutbox
+from app.models.ai_session import (
+    AiSession,
+    AiMessage,
+    AiCheckpointOutbox,
+    ensure_ai_schema_columns,
+)
 from app.database import Base, engine
 from app.api.auth import router as auth_router
 from app.api.user import router as user_router
@@ -39,6 +44,7 @@ from contextlib import asynccontextmanager, suppress
 from app.kb import warmup_kb
 
 Base.metadata.create_all(bind=engine)  # 自动帮我们创建数据库表
+ensure_ai_schema_columns(engine)
 
 
 @asynccontextmanager

@@ -23,3 +23,8 @@ class CreateSessionRequest(BaseModel):
 
 class RenameSessionRequest(BaseModel):
     title: str = Field(min_length=1, max_length=100)
+
+
+class SelectRecommendationRequest(BaseModel):
+    rank: int = Field(ge=1, le=20)
+    remark: str = Field(default="", max_length=500)

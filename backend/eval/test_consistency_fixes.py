@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 if sys.platform == "win32":
@@ -26,7 +26,12 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.ai import agent as agent_mod
-from app.ai.agent import LOCAL_ONLY_TOOLS, build_agent_graph, load_mcp_tools
+from app.ai.agent import (
+    LOCAL_ONLY_TOOLS,
+    build_agent_graph,
+    build_chat_result,
+    load_mcp_tools,
+)
 from app.ai_tools import get_equipment_booked_slots, search_open_labs
 from app.api.ai import (
     _get_session_lock,
@@ -35,6 +40,7 @@ from app.api.ai import (
     delete_ai_session,
     dismiss_draft,
     init_checkpointer,
+    select_recommendation,
 )
 from app.api.equipment import update_equipment
 from app.common.exception import BusinessException
@@ -44,6 +50,7 @@ from app.models.ai_session import AiMessage, AiSession
 from app.models.equipment import Equipment
 from app.models.reservation import Reservation
 from app.models.user import User
+from app.schemas.ai import SelectRecommendationRequest
 from app.schemas.equipment import EquipmentUpdateRequest
 from app.services.reservation_planner import plan_reservation_slots
 from app.services.reservation_service import validate_reservation_rules
@@ -267,7 +274,82 @@ async def main():
         assert "回执78内容" in sys_prompt_used, "历史缺失的 outbox_78 应注入 SystemPrompt 兜底"
         print("[5] P1-3 Outbox 上下文按 ID 去重: 已存在(outbox_77)跳过=True, 缺失(outbox_78)注入=True")
 
-        print("\n====== 第一批全部 5 项一致性修复回归验证 PASS！======")
+        # ------------------------------------------------------------
+        # [6] 结构化推荐卡片闭环：提取 + 实时复核 + 一键生成待确认草稿 + 冲突拦截
+        # ------------------------------------------------------------
+        rec_item = {
+            "rank": 1,
+            "lab_id": 1,
+            "lab_name": "自动化实验室",
+            "location": "泓理楼4-5183",
+            "capacity": 99,
+            "open_time": "08:00",
+            "close_time": "20:00",
+            "date": future_day,
+            "start_time": "15:00",
+            "end_time": "17:00",
+            "match_reason": "当天暂无其他占用",
+        }
+        parsed_rec_res = build_chat_result(
+            {
+                "messages": [
+                    HumanMessage(content="推荐个空实验室"),
+                    ToolMessage(
+                        content=json.dumps({"recommendations": [rec_item]}, ensure_ascii=False),
+                        name="recommend_reservation_slots",
+                        tool_call_id="tc_rec_1",
+                    ),
+                    AIMessage(content="为你推荐自动化实验室 15:00-17:00。"),
+                ]
+            }
+        )
+        assert len(parsed_rec_res["recommendations"]) == 1
+
+        with SessionLocal() as db:
+            rec_msg = AiMessage(
+                session_id=created_session_id,
+                role="assistant",
+                content="为你推荐方案 1。",
+                recommendations_json=json.dumps([rec_item], ensure_ascii=False),
+            )
+            db.add(rec_msg)
+            db.commit()
+            rec_msg_id = rec_msg.id
+
+        # 6a. 持会话锁时点击选择方案 -> 必须 409 拦截
+        async with _get_session_lock(created_session_id):
+            with SessionLocal() as db:
+                sel409 = False
+                try:
+                    await select_recommendation(
+                        rec_msg_id,
+                        SelectRecommendationRequest(rank=1, remark="卡片一键选择"),
+                        db,
+                        db.get(User, 1),
+                    )
+                except BusinessException as err:
+                    sel409 = err.code == 409
+                assert sel409, "会话持锁期间应拦截 select-recommendation"
+
+        # 6b. 释锁后选择方案 -> 实时校验通过并生成权威待确认草稿消息
+        with SessionLocal() as db:
+            sel_res = (
+                await select_recommendation(
+                    rec_msg_id,
+                    SelectRecommendationRequest(rank=1, remark="卡片一键选择"),
+                    db,
+                    db.get(User, 1),
+                )
+            ).data
+        assert sel_res["reservationDraft"]["lab_id"] == 1
+        assert sel_res["reservationDraft"]["start_time"] == "15:00"
+        assert sel_res["message"]["draftStatus"] == "pending"
+        print(
+            f"[6] 结构化推荐卡片闭环: 提取=1条, 持锁409拦截=True, "
+            f"一键生成待确认草稿 messageId={sel_res['messageId']}"
+        )
+
+        print("\n====== 全部 6 项一致性与结构化推荐卡片回归验证 PASS！======")
     finally:
         with SessionLocal() as db:
             if orig_eq_lab_id is not None:

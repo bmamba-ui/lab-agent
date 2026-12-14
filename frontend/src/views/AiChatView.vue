@@ -30,6 +30,7 @@ const chatContainer = ref(null)
 const sending = ref(false)
 const submittingReservation = ref(false)
 const submittingCancellation = ref(false)
+const selectingRecommendation = ref(false)
 let abortController = null
 
 // 待确认草稿及其关联的 MySQL 消息 ID（用于跨刷新恢复和状态回写）
@@ -38,7 +39,12 @@ const pendingCancellation = ref(null)
 const pendingMessageId = ref(null)
 
 function isBusy() {
-  return sending.value || submittingReservation.value || submittingCancellation.value
+  return (
+    sending.value ||
+    submittingReservation.value ||
+    submittingCancellation.value ||
+    selectingRecommendation.value
+  )
 }
 
 // 加载当前登录用户的历史会话列表
@@ -70,6 +76,7 @@ async function selectSession(sessionId) {
       content: m.content,
       sources: m.sources || [],
       toolSteps: m.toolSteps || [],
+      recommendations: m.recommendations || [],
       progressText: '',
       failed: false
     }))
@@ -164,6 +171,7 @@ function handleStreamEvent(event, assistantMessage) {
     assistantMessage.progressText = ''
     assistantMessage.sources = event.sources || []
     assistantMessage.toolSteps = event.toolSteps || []
+    assistantMessage.recommendations = event.recommendations || []
     assistantMessage.id = event.messageId || null
 
     if (event.sessionId) {
@@ -193,7 +201,11 @@ async function confirmCancellation() {
         content: result.data.receipt
       })
     }
-    ElMessage.success(result.message)
+    ElMessage.success(
+      result.data?.checkpointSynced === false
+        ? `${result.message}（对话记忆将自动补偿同步）`
+        : result.message
+    )
   } catch (error) {
     ElMessage.error(error.message)
   } finally {
@@ -217,11 +229,47 @@ async function confirmReservation() {
         content: result.data.receipt
       })
     }
-    ElMessage.success(result.message)
+    ElMessage.success(
+      result.data?.checkpointSynced === false
+        ? `${result.message}（对话记忆将自动补偿同步）`
+        : result.message
+    )
   } catch (error) {
     ElMessage.error(error.message)
   } finally {
     submittingReservation.value = false
+  }
+}
+
+async function selectRecommendationPlan(messageId, rec) {
+  if (!messageId || !rec || isBusy()) return
+  selectingRecommendation.value = true
+  try {
+    const res = await request.post(`/api/ai/messages/${messageId}/select-recommendation`, {
+      rank: rec.rank,
+      remark: ''
+    })
+    const draftMsg = res.data?.message
+    if (draftMsg) {
+      chatMessages.value.push({
+        id: draftMsg.id,
+        role: draftMsg.role,
+        content: draftMsg.content,
+        sources: draftMsg.sources || [],
+        toolSteps: draftMsg.toolSteps || [],
+        recommendations: [],
+        progressText: '',
+        failed: false
+      })
+    }
+    pendingReservation.value = res.data?.reservationDraft || null
+    pendingCancellation.value = null
+    pendingMessageId.value = res.data?.messageId || null
+    ElMessage.success(res.message || '已生成待确认预约卡片')
+  } catch (error) {
+    ElMessage.error(error.message || '选择方案失败')
+  } finally {
+    selectingRecommendation.value = false
   }
 }
 
@@ -276,6 +324,7 @@ async function sendMessage() {
     progressText: '正在连接...',
     sources: [],
     toolSteps: [],
+    recommendations: [],
     failed: false
   })
   chatMessages.value.push(assistantMessage)
@@ -407,6 +456,44 @@ onMounted(() => {
               ></div>
 
               <p v-else class="message-bubble">{{ message.content }}</p>
+
+              <!-- 结构化智能推荐卡片 -->
+              <div
+                v-if="message.role === 'assistant' && message.recommendations?.length"
+                class="recommendation-grid"
+              >
+                <div
+                  v-for="rec in message.recommendations"
+                  :key="`${message.id || index}-${rec.rank}`"
+                  class="recommendation-card"
+                >
+                  <div class="rec-header">
+                    <span class="rec-rank">推荐方案 {{ rec.rank }}</span>
+                    <span class="rec-time">{{ rec.date }} {{ rec.start_time }}–{{ rec.end_time }}</span>
+                  </div>
+                  <div class="rec-title">{{ rec.lab_name }}</div>
+                  <div class="rec-meta">
+                    <span v-if="rec.equipment_name" class="rec-tag rec-tag-eq">
+                      设备：{{ rec.equipment_name }}
+                    </span>
+                    <span v-else class="rec-tag">仅预约实验室</span>
+                    <span>{{ rec.location }}</span>
+                    <span>容纳 {{ rec.capacity }} 人</span>
+                  </div>
+                  <div v-if="rec.match_reason" class="rec-reason">✓ {{ rec.match_reason }}</div>
+                  <div class="rec-footer">
+                    <button
+                      type="button"
+                      class="rec-select-btn"
+                      :disabled="isBusy() || !message.id"
+                      @click="selectRecommendationPlan(message.id, rec)"
+                    >
+                      {{ selectingRecommendation ? '正在核验...' : '选择此方案' }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
               <small
                 v-if="message.role === 'assistant' && message.sources?.length"
                 class="message-sources"
@@ -797,5 +884,112 @@ onMounted(() => {
   color: #7d8ba4;
   font-size: 13px;
   line-height: 1.6;
+}
+
+.recommendation-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+  width: 100%;
+  margin-top: 12px;
+}
+
+.recommendation-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid #dce3f6;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(62, 84, 200, 0.05);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.recommendation-card:hover {
+  border-color: #5d73e8;
+  box-shadow: 0 4px 14px rgba(93, 115, 232, 0.12);
+}
+
+.rec-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.rec-rank {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #edf1fb;
+  color: #465cd4;
+  font-weight: 600;
+}
+
+.rec-time {
+  color: #2f3b52;
+  font-weight: 600;
+}
+
+.rec-title {
+  color: #1f293d;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.rec-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: #64748b;
+  font-size: 12px;
+}
+
+.rec-tag {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.rec-tag-eq {
+  background: #eef2ff;
+  color: #4338ca;
+  font-weight: 500;
+}
+
+.rec-reason {
+  color: #15803d;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.rec-footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+
+.rec-select-btn {
+  padding: 6px 14px;
+  border: 1px solid #5d73e8;
+  border-radius: 8px;
+  background: #5d73e8;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, opacity 0.15s;
+}
+
+.rec-select-btn:hover:not(:disabled) {
+  background: #4a60d6;
+}
+
+.rec-select-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 </style>

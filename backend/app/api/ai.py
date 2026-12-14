@@ -40,6 +40,7 @@ from app.schemas.ai import (
     ChatRequest,
     CreateSessionRequest,
     RenameSessionRequest,
+    SelectRecommendationRequest,
 )
 from app.services.reservation_service import validate_reservation_rules
 from app.utils.time_utils import now_china
@@ -116,6 +117,7 @@ def _serialize_message(m: AiMessage) -> dict:
         "toolSteps": _parse_json_field(m.tool_steps_json, []),
         "reservationDraft": _parse_json_field(m.reservation_draft_json, None),
         "cancellationDraft": _parse_json_field(m.cancellation_draft_json, None),
+        "recommendations": _parse_json_field(m.recommendations_json, []),
         "draftStatus": m.draft_status,
         "createTime": m.create_time.isoformat() if m.create_time else None,
     }
@@ -205,6 +207,11 @@ def _save_assistant_message(session_id: int, result_data: dict) -> int:
             cancellation_draft_json=(
                 json.dumps(result_data["cancellationDraft"], ensure_ascii=False)
                 if result_data.get("cancellationDraft")
+                else None
+            ),
+            recommendations_json=(
+                json.dumps(result_data["recommendations"], ensure_ascii=False)
+                if result_data.get("recommendations")
                 else None
             ),
             draft_status="pending" if has_draft else None,
@@ -533,6 +540,7 @@ async def chat_stream(
                 "toolSteps": result_data["toolSteps"],
                 "reservationDraft": result_data["reservationDraft"],
                 "cancellationDraft": result_data["cancellationDraft"],
+                "recommendations": result_data.get("recommendations", []),
             }
             if session_id is not None:
                 message_id = _save_assistant_message(session_id, result_data)
@@ -950,5 +958,101 @@ async def dismiss_draft(
                 "draftStatus": "cancelled",
                 "idempotent": False,
                 "checkpointSynced": sync_res["pending"] == 0,
+            },
+        )
+
+
+@router.post("/messages/{message_id}/select-recommendation")
+async def select_recommendation(
+    message_id: int,
+    data: SelectRecommendationRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """用户一键选择结构化推荐卡片：持会话锁实时复核资源可用性，并直接生成权威待确认草稿（零模型开销）。"""
+    session_id = _resolve_message_session_id_or_404(db, message_id, current_user.id)
+    lock = _get_session_lock(session_id)
+    if lock.locked():
+        raise BusinessException(
+            code=409, message="当前会话正在生成回答，请等待本轮完成后再选择方案"
+        )
+
+    async with lock:
+        msg = db.query(AiMessage).filter(AiMessage.id == message_id).first()
+        if msg is None:
+            raise BusinessException(code=404, message="消息不存在")
+
+        session = _get_user_session_or_404(db, msg.session_id, current_user.id)
+        recs = _parse_json_field(msg.recommendations_json, [])
+        if not isinstance(recs, list) or not recs:
+            raise BusinessException(code=400, message="该消息不包含可选择的推荐方案")
+
+        picked = next(
+            (item for item in recs if isinstance(item, dict) and item.get("rank") == data.rank),
+            None,
+        )
+        if picked is None:
+            raise BusinessException(code=404, message=f"未找到序号为 {data.rank} 的推荐方案")
+
+        # 实时复核当前数据库状态与冲突（与正式预约共用单一事实来源）
+        checked = validate_reservation_rules(
+            db,
+            lab_id=int(picked["lab_id"]),
+            equipment_id=picked.get("equipment_id"),
+            reservation_date=str(picked["date"]),
+            start_time_str=str(picked["start_time"]),
+            end_time_str=str(picked["end_time"]),
+            remark=data.remark,
+            for_update=False,
+        )
+
+        draft_dict = {
+            "lab_id": checked["lab"].id,
+            "lab_name": checked["lab"].name,
+            "equipment_id": checked["equipment"].id if checked["equipment"] else None,
+            "date": checked["date"],
+            "start_time": checked["start_time"],
+            "end_time": checked["end_time"],
+            "remark": checked["remark"],
+        }
+        if checked["equipment"] is not None:
+            draft_dict["equipment_name"] = checked["equipment"].name
+
+        lines = [
+            f"已为你选中推荐方案 {data.rank}，并实时核验当前可用，整理待确认资料如下：",
+            f"- 实验室：{draft_dict['lab_name']}",
+        ]
+        if draft_dict.get("equipment_name"):
+            lines.append(f"- 设备：{draft_dict['equipment_name']}")
+        else:
+            lines.append("- 类型：仅预约实验室")
+        lines.extend(
+            [
+                f"- 日期：{draft_dict['date']}",
+                f"- 时段：{draft_dict['start_time']}–{draft_dict['end_time']}",
+                f"- 备注：{draft_dict['remark'] or '无'}",
+                "",
+                "当前预约**尚未提交**，请核对下方卡片后点击「确认提交」。",
+            ]
+        )
+
+        draft_msg = AiMessage(
+            session_id=session.id,
+            role="assistant",
+            content="\n".join(lines),
+            reservation_draft_json=json.dumps(draft_dict, ensure_ascii=False),
+            draft_status="pending",
+        )
+        db.add(draft_msg)
+        session.update_time = now_china()
+        db.commit()
+        db.refresh(draft_msg)
+
+        return Response.success(
+            message="已生成待确认预约卡片，请核对后提交",
+            data={
+                "messageId": draft_msg.id,
+                "reservationDraft": draft_dict,
+                "message": _serialize_message(draft_msg),
             },
         )

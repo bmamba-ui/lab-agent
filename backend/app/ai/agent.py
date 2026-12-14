@@ -399,6 +399,7 @@ def build_chat_result(result: dict) -> dict:
     tool_steps = []
     reservation_draft = None
     cancellation_draft = None
+    recommendations = []
 
     messages = result["messages"]
     last_human_idx = -1
@@ -426,6 +427,15 @@ def build_chat_result(result: dict) -> dict:
                 if label_src and label_src not in sources:
                     sources.append(label_src)
 
+        if (
+            message.name == "recommend_reservation_slots"
+            and not has_error
+            and isinstance(tool_result, dict)
+        ):
+            recs = tool_result.get("recommendations")
+            if isinstance(recs, list):
+                recommendations = recs
+
         if message.name in (
             "prepare_lab_reservation",
             "prepare_equipment_reservation",
@@ -441,6 +451,9 @@ def build_chat_result(result: dict) -> dict:
         status = "未完成" if has_error else "完成"
         tool_steps.append(f"{label}:{status}")
 
+    if reservation_draft is not None or cancellation_draft is not None:
+        recommendations = []
+
     return {
         "role": "assistant",
         "content": content.strip(),
@@ -448,4 +461,5 @@ def build_chat_result(result: dict) -> dict:
         "toolSteps": tool_steps,
         "reservationDraft": reservation_draft,
         "cancellationDraft": cancellation_draft,
+        "recommendations": recommendations,
     }

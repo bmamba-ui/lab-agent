@@ -1,4 +1,4 @@
-from sqlalchemy import ForeignKey, Integer, String, Text
+from sqlalchemy import ForeignKey, Integer, String, Text, inspect, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
 from app.models.user import User
@@ -68,6 +68,11 @@ class AiMessage(Base):
         nullable=True,
         comment="待确认取消草稿 JSON",
     )
+    recommendations_json: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="智能规划结构化推荐方案 JSON",
+    )
     draft_status: Mapped[str | None] = mapped_column(
         String(20),
         nullable=True,
@@ -121,3 +126,16 @@ class AiCheckpointOutbox(Base):
         index=True,
         comment="0-待同步至Checkpointer，1-已同步",
     )
+
+
+def ensure_ai_schema_columns(bind_engine) -> None:
+    """幂等补齐增量列（兼容已有 MySQL 库与 SQLite 内存测试库）。"""
+    inspector = inspect(bind_engine)
+    if not inspector.has_table("ai_messages"):
+        return
+    cols = {col["name"] for col in inspector.get_columns("ai_messages")}
+    if "recommendations_json" not in cols:
+        with bind_engine.begin() as conn:
+            conn.execute(
+                text("ALTER TABLE ai_messages ADD COLUMN recommendations_json TEXT NULL")
+            )
