@@ -18,6 +18,8 @@ const { userInfo } = useUser()
 const dashboard = ref(null)
 const loading = ref(false)
 const loadError = ref('')
+const aiObsSummary = ref(null)
+const aiObsTraces = ref([])
 const user = computed(() => dashboard.value?.user || userInfo.value)
 const isAdmin = computed(() => user.value?.role === 'admin')
 const stats = computed(() => dashboard.value?.stats)
@@ -184,6 +186,19 @@ async function loadDashboard() {
     const result = await request.get('/api/dashboard')
     if (!result.data?.stats) throw new Error('工作台数据不完整，请稍后重试')
     dashboard.value = result.data
+    if (result.data?.user?.role === 'admin') {
+      try {
+        const [obsRes, traceRes] = await Promise.all([
+          request.get('/api/ai/observability/summary', { params: { days: 7 } }),
+          request.get('/api/ai/observability/traces', { params: { limit: 6 } })
+        ])
+        aiObsSummary.value = obsRes.data || null
+        aiObsTraces.value = traceRes.data || []
+      } catch {
+        aiObsSummary.value = null
+        aiObsTraces.value = []
+      }
+    }
   } catch (error) {
     dashboard.value = null
     loadError.value = error.message || '工作台加载失败，请稍后重试'
@@ -394,6 +409,89 @@ onMounted(loadDashboard)
         </div>
       </section>
     </div>
+
+    <section
+      v-if="isAdmin && aiObsSummary"
+      class="surface-card obs-panel"
+      aria-labelledby="obs-title"
+    >
+      <div class="card-heading">
+        <div>
+          <span class="section-kicker">AGENT OBSERVABILITY</span>
+          <h2 id="obs-title">AI Agent 运行可观测性（近 {{ aiObsSummary.windowDays }} 天）</h2>
+        </div>
+        <span class="muted">
+          Outbox 积压：{{ aiObsSummary.outbox?.pendingBacklog ?? 0 }} 条
+        </span>
+      </div>
+
+      <div class="obs-kpi-grid">
+        <div class="obs-kpi">
+          <span class="obs-label">对话请求 / 成功率</span>
+          <strong>
+            {{ aiObsSummary.requests?.total ?? 0 }}
+            <small v-if="aiObsSummary.requests?.successRate != null">
+              ({{ aiObsSummary.requests.successRate }}%)
+            </small>
+          </strong>
+          <small>错误 {{ aiObsSummary.requests?.error ?? 0 }} · 中断 {{ aiObsSummary.requests?.aborted ?? 0 }}</small>
+        </div>
+        <div class="obs-kpi">
+          <span class="obs-label">端到端延迟 (P50 / P95)</span>
+          <strong>
+            {{ aiObsSummary.latency?.p50TotalMs ?? '—' }} / {{ aiObsSummary.latency?.p95TotalMs ?? '—' }} ms
+          </strong>
+          <small>平均 TTFT {{ aiObsSummary.latency?.avgTtftMs ?? '—' }} ms</small>
+        </div>
+        <div class="obs-kpi">
+          <span class="obs-label">平均 Token / 调用次数</span>
+          <strong>{{ aiObsSummary.tokens?.avgTokens ?? 0 }}</strong>
+          <small>均 {{ aiObsSummary.tokens?.avgLlmCalls ?? 0 }} 次 LLM · 护栏拦截 {{ aiObsSummary.tools?.guardrailHits ?? 0 }}</small>
+        </div>
+        <div class="obs-kpi">
+          <span class="obs-label">草稿确认率 / 放弃率</span>
+          <strong>
+            {{ aiObsSummary.funnel?.confirmRate != null ? aiObsSummary.funnel.confirmRate + '%' : '—' }}
+          </strong>
+          <small>
+            确认 {{ aiObsSummary.funnel?.draftsConfirmed ?? 0 }} · 放弃 {{ aiObsSummary.funnel?.draftsCancelled ?? 0 }} · 迭代 {{ aiObsSummary.funnel?.draftsSuperseded ?? 0 }}
+          </small>
+        </div>
+      </div>
+
+      <div v-if="aiObsTraces.length" class="obs-trace-wrap">
+        <div class="obs-subhead">近期链路追踪（Trace）</div>
+        <table class="obs-table">
+          <thead>
+            <tr>
+              <th>Trace ID</th>
+              <th>用户提问摘要</th>
+              <th>状态</th>
+              <th>耗时 / TTFT</th>
+              <th>Tokens</th>
+              <th>工具数</th>
+              <th>草稿</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="tr in aiObsTraces" :key="tr.traceId">
+              <td><code>{{ tr.traceId }}</code></td>
+              <td class="obs-query-cell" :title="tr.queryPreview">{{ tr.queryPreview || '—' }}</td>
+              <td>
+                <span class="obs-badge" :class="tr.status">{{ tr.status }}</span>
+              </td>
+              <td>{{ tr.totalMs }}ms / {{ tr.ttftMs ?? '—' }}ms</td>
+              <td>{{ tr.totalTokens }}</td>
+              <td>
+                {{ tr.toolCallsCount }}
+                <small v-if="tr.guardrailHits > 0">(护栏{{ tr.guardrailHits }})</small>
+              </td>
+              <td>{{ tr.draftType }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
 
     <section class="surface-card assistant-panel" aria-labelledby="assistant-title">
       <div class="card-heading">
@@ -686,6 +784,110 @@ onMounted(loadDashboard)
     align-items: flex-start;
     flex-wrap: wrap;
     gap: 12px;
+  }
+}
+
+.obs-panel {
+  padding: 24px;
+  margin-bottom: 24px;
+}
+
+.obs-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 14px;
+}
+
+.obs-kpi {
+  padding: 14px 16px;
+  border: 1px solid #e6ebf5;
+  border-radius: 12px;
+  background: #f8faff;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.obs-label {
+  font-size: 12px;
+  color: #6b7a99;
+}
+
+.obs-kpi strong {
+  font-size: 20px;
+  color: #1f2a44;
+}
+
+.obs-kpi small {
+  font-size: 12px;
+  color: #7d8ba4;
+}
+
+.obs-trace-wrap {
+  margin-top: 18px;
+  overflow-x: auto;
+}
+
+.obs-subhead {
+  font-size: 13px;
+  font-weight: 600;
+  color: #3f4d67;
+  margin-bottom: 10px;
+}
+
+.obs-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.obs-table th,
+.obs-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid #edf1f7;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.obs-table th {
+  color: #6b7a99;
+  font-weight: 600;
+  background: #f7f9fd;
+}
+
+.obs-query-cell {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.obs-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.obs-badge.ok {
+  background: #e8f7ee;
+  color: #15803d;
+}
+
+.obs-badge.error {
+  background: #fde8e8;
+  color: #d94343;
+}
+
+.obs-badge.aborted {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+@media (max-width: 1024px) {
+  .obs-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 </style>

@@ -32,7 +32,7 @@ from app.common.exception import BusinessException
 from app.common.response import Response
 from app.config import settings
 from app.database import SessionLocal, get_db
-from app.dependencies.auth import get_current_user
+from app.dependencies.auth import get_current_admin, get_current_user
 from app.models.ai_session import AiCheckpointOutbox, AiMessage, AiSession
 from app.models.reservation import Reservation, ReservationIdempotency
 from app.models.user import User
@@ -41,6 +41,11 @@ from app.schemas.ai import (
     CreateSessionRequest,
     RenameSessionRequest,
     SelectRecommendationRequest,
+)
+from app.services.ai_observability import (
+    TraceCollector,
+    get_observability_summary,
+    list_recent_traces,
 )
 from app.services.reservation_service import validate_reservation_rules
 from app.utils.time_utils import now_china
@@ -465,6 +470,18 @@ async def chat(data: ChatRequest, current_user: User = Depends(get_current_user)
     if lock is None and session_id is not None:
         lock = _get_session_lock(session_id)
 
+    last_user_msg = (
+        graph_input["messages"][-1]["content"]
+        if graph_input.get("messages")
+        else ""
+    )
+    collector = TraceCollector(
+        user_id=current_user.id,
+        endpoint="chat",
+        user_query=str(last_user_msg),
+        session_id=session_id,
+    )
+
     async def _run():
         if session_id is not None:
             sync_res = await sync_pending_outbox_for_session(session_id)
@@ -475,27 +492,39 @@ async def chat(data: ChatRequest, current_user: User = Depends(get_current_user)
         try:
             result = await target_graph.ainvoke(graph_input, config=graph_config)
         except GraphRecursionError:
+            collector.mark_error("GraphRecursionError")
             raise BusinessException(
                 code=503, message="本次查询步骤过多，请缩小查询范围后重试"
             )
         except AuthenticationError:
+            collector.mark_error("AuthenticationError")
             raise BusinessException(code=503, message="AI服务认证失败，请检查模型密钥")
-        except APIError:
+        except APIError as exc:
+            collector.mark_error(f"APIError: {exc}")
             raise BusinessException(code=502, message="AI服务暂不可用，请稍后再试")
+        except Exception as exc:
+            collector.mark_error(f"{type(exc).__name__}: {exc}")
+            raise
 
         result_data = build_chat_result(result)
+        collector.finalize_from_state(result, result_data)
         if session_id is not None:
             message_id = _save_assistant_message(session_id, result_data)
+            collector.message_id = message_id
             result_data["sessionId"] = session_id
             result_data["sessionTitle"] = session_title
             result_data["messageId"] = message_id
+        result_data["traceId"] = collector.trace_id
         return result_data
 
-    if lock is not None:
-        async with lock:
+    try:
+        if lock is not None:
+            async with lock:
+                result_data = await _run()
+        else:
             result_data = await _run()
-    else:
-        result_data = await _run()
+    finally:
+        collector.save()
 
     return Response.success(data=result_data)
 
@@ -509,6 +538,7 @@ async def chat_stream(
     async def generate_events():
         lock = None
         acquired = False
+        collector: TraceCollector | None = None
         try:
             if not settings.LLM_API_KEY.strip():
                 raise BusinessException(code=503, message="AI服务尚未配置")
@@ -530,6 +560,18 @@ async def chat_stream(
                 await lock.acquire()
                 acquired = True
 
+            last_user_msg = (
+                graph_input["messages"][-1]["content"]
+                if graph_input.get("messages")
+                else ""
+            )
+            collector = TraceCollector(
+                user_id=user_id,
+                endpoint="chat_stream",
+                user_query=str(last_user_msg),
+                session_id=session_id,
+            )
+
             if session_id is not None:
                 sync_res = await sync_pending_outbox_for_session(session_id)
                 graph_input["outbox_notices"] = sync_res["pending_items"]
@@ -545,6 +587,7 @@ async def chat_stream(
                 config=graph_config,
                 version="v2",
             ):
+                collector.on_event(event)
                 if event["event"] == "on_chat_model_stream":
                     chunk = event["data"]["chunk"]
                     text = chunk.content
@@ -590,8 +633,10 @@ async def chat_stream(
                 raise BusinessException(code=502, message="未取得完整的图运行结果")
 
             result_data = build_chat_result(final_state)
+            collector.finalize_from_state(final_state, result_data)
             done_payload = {
                 "type": "done",
+                "traceId": collector.trace_id,
                 "content": result_data["content"],
                 "sources": result_data["sources"],
                 "toolSteps": result_data["toolSteps"],
@@ -601,22 +646,33 @@ async def chat_stream(
             }
             if session_id is not None:
                 message_id = _save_assistant_message(session_id, result_data)
+                collector.message_id = message_id
                 done_payload["sessionId"] = session_id
                 done_payload["sessionTitle"] = session_title
                 done_payload["messageId"] = message_id
 
             yield encode_sse(done_payload)
+        except asyncio.CancelledError:
+            if collector is not None:
+                collector.mark_aborted()
+            raise
         except BusinessException as error:
+            if collector is not None:
+                collector.mark_error(error.message)
             yield encode_sse({"type": "error", "message": error.message})
         except GraphRecursionError:
+            if collector is not None:
+                collector.mark_error("GraphRecursionError")
             yield encode_sse(
                 {
                     "type": "error",
                     "message": "本次查询步骤过多，请缩小查询范围后重试",
                 }
             )
-        except Exception:
+        except Exception as exc:
             logger.exception("AI流式对话失败")
+            if collector is not None:
+                collector.mark_error(f"{type(exc).__name__}: {exc}")
             yield encode_sse(
                 {
                     "type": "error",
@@ -624,6 +680,8 @@ async def chat_stream(
                 }
             )
         finally:
+            if collector is not None:
+                collector.save()
             if acquired and lock is not None:
                 lock.release()
 
@@ -1172,3 +1230,24 @@ async def select_recommendation(
                 "checkpointSynced": checkpoint_synced,
             },
         )
+
+
+@router.get("/observability/summary")
+def ai_observability_summary(
+    days: int = 7,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_admin),
+):
+    """管理员专用：获取近 N 天 AI Agent 运行延迟、Token、RAG 质量、护栏、草稿转化率与 Outbox 健康度。"""
+    return Response.success(data=get_observability_summary(db, days=days))
+
+
+@router.get("/observability/traces")
+def ai_observability_traces(
+    limit: int = 20,
+    status: str | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_admin),
+):
+    """管理员专用：查看近期 AI Agent 请求执行链路明细（按 trace_id 排查问题）。"""
+    return Response.success(data=list_recent_traces(db, limit=limit, status=status))
