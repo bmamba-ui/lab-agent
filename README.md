@@ -1,5 +1,6 @@
 # 智研 LabSpace — 基于 LangGraph 的实验室预约与智能管理 Agent 平台
 
+[![LabSpace CI](https://github.com/bmamba-ui/lab-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/bmamba-ui/lab-agent/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.168-009688?logo=fastapi&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/LangGraph-Agent-1C3C3C)
@@ -66,7 +67,20 @@ flowchart LR
 
 ---
 
-## 三、核心功能一览
+## 三、产品效果演示
+
+### 1. 跨实验室智能规划 + 结构化交互推荐卡片（一键选方案零 LLM 开销）
+![结构化智能推荐卡片](docs/images/smart-recommendation-cards.jpg)
+
+### 2. 多重约束求解（容量最贴合排序 + 自动绕开已占时段）
+![容量约束与冲突绕开规划](docs/images/capacity-conflict-planning.png)
+
+### 3. 时段冲突拦截 + 最近首尾相接备选推荐
+![冲突拦截与备选推荐](docs/images/conflict-alternative-slots.png)
+
+---
+
+## 四、核心功能一览
 
 | 模块 | 主要能力 |
 |---|---|
@@ -76,7 +90,7 @@ flowchart LR
 
 ---
 
-## 四、量化评测与自动化验证
+## 五、量化评测与自动化验证
 
 ### 1. 端到端 Agent 演进评测（9 维度 / 41 题，规则断言 + LLM-as-a-Judge）
 
@@ -119,7 +133,7 @@ flowchart LR
 
 ---
 
-## 五、项目目录结构
+## 六、项目目录结构
 
 ```text
 lab-agent/
@@ -168,7 +182,7 @@ lab-agent/
 
 ---
 
-## 六、快速启动
+## 七、快速启动
 
 ### 方式 A：Docker Compose 全栈一键部署（推荐体验 / 服务器部署）
 ```bash
@@ -227,7 +241,7 @@ Copy-Item backend\.env.example backend\.env
 
 ---
 
-## 七、运行测试与评测
+## 八、运行测试与评测
 
 ```powershell
 # 0. 全隔离 CI 回归测试（独立临时 SQLite + MemorySaver，零外部依赖，与 GitHub Actions 一致）
@@ -253,7 +267,7 @@ Copy-Item backend\.env.example backend\.env
 
 ---
 
-## 八、已知边界与后续规划
+## 九、已知边界与后续规划
 
 - **多进程分布式会话锁**：当前会话互斥锁基于进程内 `asyncio.Lock`，单实例运行安全；多副本容器部署时需替换为 Redis 分布式锁。
 - **动态工具路由**：随着工具扩展至 12 个，后续可按用户意图做轻量动态工具子集路由（保留低置信度全量回退）以进一步压低单次推理 Token。
