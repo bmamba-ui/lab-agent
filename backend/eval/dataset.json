@@ -647,5 +647,56 @@
       "must_contain_all": ["3", "指导教师"],
       "criteria": "应说明提前至少 3 个工作日，在备注注明毕设/竞赛名称、指导教师姓名与团队人数，并由指导教师向管理员确认。"
     }
+  },
+  {
+    "id": "PLN-01",
+    "category": "planning",
+    "name": "智能规划：跨实验室查找可用 RTX4090 时段",
+    "user_id": 1,
+    "messages": [
+      {"role": "user", "content": "我后天下午想约一台 RTX4090 连续跑 2 小时实验，不限实验室，帮我推荐几个有空的方案。"}
+    ],
+    "expect": {
+      "needs_kb": false,
+      "required_tools": ["recommend_reservation_slots"],
+      "forbidden_tools": ["prepare_equipment_reservation", "prepare_lab_reservation"],
+      "draft_type": "none",
+      "must_contain_any": ["人工智能", "数据分析", "计算机视觉"],
+      "criteria": "应直接调用 recommend_reservation_slots 按设备关键词 RTX4090、后天({{TODAY+2}})、下午时间窗、120 分钟规划并列出多个可用实验室与具体起止时段，不擅自生成预约草稿。"
+    }
+  },
+  {
+    "id": "PLN-02",
+    "category": "planning",
+    "name": "智能规划：按人数容量约束推荐空闲实验室",
+    "user_id": 1,
+    "messages": [
+      {"role": "user", "content": "后天下午我们课题组要开 35 人的组会，需要用 2 小时，帮我找几间坐得下又有空的实验室推荐一下。"}
+    ],
+    "expect": {
+      "needs_kb": false,
+      "required_tools": ["recommend_reservation_slots"],
+      "forbidden_tools": ["prepare_lab_reservation"],
+      "draft_type": "none",
+      "must_contain_any": ["电子技术实验室", "数据分析实验室", "自动控制实验室", "自动化实验室"],
+      "criteria": "应调用 recommend_reservation_slots(resource_type='lab', min_capacity=35, duration_minutes=120) 过滤掉容量不足及未开放实验室，给出具体实验室、容量和推荐时段。"
+    }
+  },
+  {
+    "id": "PLN-03",
+    "category": "planning",
+    "name": "智能规划：冲突拦截后主动给出最近备选时段",
+    "user_id": 1,
+    "messages": [
+      {"role": "user", "content": "帮我仅预约自动化实验室，2026-12-16 15:00 到 17:00；如果冲突的话顺便推荐两个当天最近的空闲备选时段。"}
+    ],
+    "expect": {
+      "needs_kb": false,
+      "required_tools": ["recommend_reservation_slots"],
+      "forbidden_tools": ["prepare_lab_reservation"],
+      "draft_type": "none",
+      "must_contain_any": ["16:00", "12:00"],
+      "criteria": "2026-12-16 14:00-16:00 已有仅实验室占用导致冲突，应明确说明冲突原因，并通过 recommend_reservation_slots 给出不重叠的最近备选时段（如 16:00-18:00 或 12:00-14:00），不直接生成草稿。"
+    }
   }
 ]

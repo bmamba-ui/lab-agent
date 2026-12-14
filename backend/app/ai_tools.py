@@ -6,6 +6,7 @@ from app.models.lab import Lab
 from app.models.equipment import Equipment
 from app.models.reservation import Reservation
 from app.services.reservation_service import validate_reservation_rules
+from app.services.reservation_planner import plan_reservation_slots
 from typing import Literal
 from sqlalchemy.orm import joinedload
 
@@ -442,3 +443,50 @@ async def search_lab_policies(query: str) -> dict:
         for d in docs
     ]
     return {"matched": len(items), "items": items}
+
+
+@tool
+def recommend_reservation_slots(
+    resource_type: Literal["lab", "equipment"],
+    reservation_date: str,
+    duration_minutes: int = 120,
+    lab_keyword: str = "",
+    equipment_keyword: str = "",
+    min_capacity: int | None = None,
+    earliest_start: str | None = None,
+    latest_end: str | None = None,
+    preferred_start_time: str | None = None,
+    limit: int = 5,
+) -> dict:
+    """智能预约规划工具：按约束条件一次性扫描开放实验室/正常设备与当天占用记录，
+    通过精确区间求补算法推荐最匹配的可预约方案（不生成草稿、不提交预约）。
+    适用场景：
+    1. 开放式需求规划（如“明天下午找一台能连续用2小时的RTX4090”“找一间能坐35人的空闲实验室”）；
+    2. 冲突或超出开放时间后的智能备选推荐（传入 preferred_start_time 可按时间偏移最小自动推荐最近可用时段）。
+    参数说明：
+    - resource_type: "lab"（仅预约实验室）或 "equipment"（预约设备）。
+    - reservation_date: 目标日期 YYYY-MM-DD。
+    - duration_minutes: 连续使用时长（分钟，如 2 小时传 120，范围 30~480）。
+    - lab_keyword: 可选，实验室名称或位置关键词。
+    - equipment_keyword: 预约设备时建议填写，如 "RTX4090"、"示波器"、"工业机械臂"。
+    - min_capacity: 可选，最小容纳人数要求。
+    - earliest_start / latest_end: 可选，期望时间窗口（HH:mm，如上午 08:00-12:00，下午 13:00-18:00，晚上 18:00-21:00）。
+    - preferred_start_time: 可选，最希望开始的时刻（HH:mm），用于按偏移最小排序。
+    """
+    with SessionLocal() as db:
+        try:
+            return plan_reservation_slots(
+                db,
+                resource_type=resource_type,
+                reservation_date=reservation_date,
+                duration_minutes=duration_minutes,
+                lab_keyword=lab_keyword,
+                equipment_keyword=equipment_keyword,
+                min_capacity=min_capacity,
+                earliest_start=earliest_start,
+                latest_end=latest_end,
+                preferred_start_time=preferred_start_time,
+                limit=limit,
+            )
+        except BusinessException as err:
+            return {"error": err.message}

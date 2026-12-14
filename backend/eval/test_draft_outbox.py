@@ -20,14 +20,12 @@ from app.api.ai import (
     dismiss_draft,
     init_checkpointer,
     sync_pending_outbox_for_session,
-    update_draft_status,
 )
 from app.common.exception import BusinessException
 from app.database import Base, SessionLocal, engine
 from app.models.ai_session import AiCheckpointOutbox, AiMessage, AiSession
 from app.models.reservation import Reservation
 from app.models.user import User
-from app.schemas.ai import UpdateDraftStatusRequest
 
 
 async def main():
@@ -133,29 +131,39 @@ async def main():
         )
         assert blocked_reverse and blocked_plain
 
-        # 1.3 权威真实状态一致性：预约被取消后重放确认，必须反映真实状态 3（已取消），且忽略旧接口伪造回执
+        # 1.3 权威真实状态一致性：预约被取消后重放确认，必须反映真实状态 3（已取消）
         with SessionLocal() as db:
             r_obj = db.get(Reservation, res_id)
             r_obj.status = 3
             db.commit()
         with SessionLocal() as db:
-            replay = (
-                await update_draft_status(
-                    draft_msg_id,
-                    UpdateDraftStatusRequest(
-                        status="confirmed", receipt_content="伪造：状态：已通过"
-                    ),
-                    db,
-                    db.get(User, 1),
-                )
-            ).data
+            replay = (await confirm_draft(draft_msg_id, db, db.get(User, 1))).data
         print(
             f"[3] 已取消预约幂等重放: status={replay['reservation']['status']} "
             f"({replay['reservation']['statusName']}), receipt首行={replay['receipt'].splitlines()[0]}"
         )
         assert replay["reservation"]["status"] == 3
         assert "已取消" in replay["receipt"]
-        assert "伪造" not in replay["receipt"]
+
+        # 1.4 模拟极端故障：PG 已写入成功，但 MySQL 尚未更新 synced=1 即崩溃 -> 重试补偿必须按固定 ID 去重不重复！
+        with SessionLocal() as db:
+            ob1 = (
+                db.query(AiCheckpointOutbox)
+                .filter(AiCheckpointOutbox.source_message_id == draft_msg_id)
+                .first()
+            )
+            ob1_id = ob1.id
+            ob1.synced = 0
+            db.commit()
+        retry_res = await sync_pending_outbox_for_session(sid1)
+        state1_after = await graph.aget_state({"configurable": {"thread_id": tid1}})
+        pg_msgs1_after = state1_after.values.get("messages", [])
+        print(
+            f"[4] 模拟 PG 写入后 MySQL 断电重试: retry={retry_res}, "
+            f"PG 记忆条数={len(pg_msgs1_after)}(应严格为1), msg_id={pg_msgs1_after[0].id}"
+        )
+        assert len(pg_msgs1_after) == 1
+        assert pg_msgs1_after[0].id == f"outbox_{ob1_id}"
 
         # ------------------------------------------------------------
         # 场景 5：模拟 Checkpointer 同步失败 -> Outbox 保持 synced=0 -> 下轮补偿恢复
@@ -214,7 +222,13 @@ async def main():
                     .first()
                 )
                 assert ob is not None and ob.synced == 0
-            print("[4] 模拟 PG 故障: 接口明确返回 checkpointSynced=False，Outbox 保留 synced=0")
+            # 持续故障时调用补偿，必须返回 pending_contents 供本轮上下文兜底注入
+            still_fail = await sync_pending_outbox_for_session(sid2)
+            assert still_fail["pending"] == 1 and len(still_fail["pending_contents"]) == 1
+            print(
+                f"[5] 模拟 PG 持续故障: checkpointSynced=False, Outbox synced=0, "
+                f"上下文兜底回执条数={len(still_fail['pending_contents'])}"
+            )
         finally:
             # 恢复 Checkpointer
             graph.aupdate_state = orig_aupdate
@@ -231,12 +245,12 @@ async def main():
             )
             assert ob_after.synced == 1
         print(
-            f"[5] PG 恢复后自动补偿: comp={comp}, PG 记忆已补回条数={len(pg_msgs2)}, "
+            f"[6] PG 恢复后自动补偿: comp={comp}, PG 记忆已补回条数={len(pg_msgs2)}, "
             f"首行={pg_msgs2[0].splitlines()[0]}"
         )
         assert comp["synced"] == 1 and comp["pending"] == 0 and len(pg_msgs2) == 1
 
-        print("\n====== 全部 5 项 P0 权威确认 / 幂等 / Outbox 补偿回归测试 PASS！======")
+        print("\n====== 全部 6 项 P0/P1 Outbox 幂等消费与故障补偿回归测试 PASS！======")
     finally:
         # 精确清理测试数据
         with SessionLocal() as db:

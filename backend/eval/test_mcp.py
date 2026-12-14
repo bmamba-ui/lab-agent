@@ -20,8 +20,10 @@ async def main():
     )
 
     tools = await client.get_tools()
-    print("通过 MCP 协议动态发现的工具列表:", [t.name for t in tools])
-    assert len(tools) == 4
+    tool_names = [t.name for t in tools]
+    print("通过 MCP 协议动态发现的工具列表:", tool_names)
+    assert len(tools) == 5
+    assert "recommend_reservation_slots" in tool_names
 
     # 找到 search_open_labs 工具，通过标准 MCP 协议跨进程调用一次
     search_tool = next(t for t in tools if t.name == "search_open_labs")

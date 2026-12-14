@@ -7,9 +7,11 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 from mcp.server.fastmcp import FastMCP
+from typing import Literal
 from app.ai_tools import (
     get_equipment_booked_slots as _get_equipment_booked_slots,
     get_lab_booked_slots as _get_lab_booked_slots,
+    recommend_reservation_slots as _recommend_reservation_slots,
     search_lab_equipment as _search_lab_equipment,
     search_open_labs as _search_open_labs,
 )
@@ -54,6 +56,34 @@ def get_equipment_booked_slots(equipment_id: int, reservation_date: str) -> dict
     """
     return _get_equipment_booked_slots.func(
         equipment_id=equipment_id, reservation_date=reservation_date
+    )
+
+
+@mcp.tool()
+def recommend_reservation_slots(
+    resource_type: Literal["lab", "equipment"],
+    reservation_date: str,
+    duration_minutes: int = 120,
+    lab_keyword: str = "",
+    equipment_keyword: str = "",
+    min_capacity: int | None = None,
+    earliest_start: str | None = None,
+    latest_end: str | None = None,
+    preferred_start_time: str | None = None,
+    limit: int = 5,
+) -> dict:
+    """智能预约规划工具：按约束条件精确求解可用实验室/设备与空闲时段，返回按匹配度排序的推荐方案。"""
+    return _recommend_reservation_slots.func(
+        resource_type=resource_type,
+        reservation_date=reservation_date,
+        duration_minutes=duration_minutes,
+        lab_keyword=lab_keyword,
+        equipment_keyword=equipment_keyword,
+        min_capacity=min_capacity,
+        earliest_start=earliest_start,
+        latest_end=latest_end,
+        preferred_start_time=preferred_start_time,
+        limit=limit,
     )
 
 

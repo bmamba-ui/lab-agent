@@ -29,6 +29,7 @@ from app.ai_tools import (
     prepare_cancel_reservation,
     prepare_equipment_reservation,
     prepare_lab_reservation,
+    recommend_reservation_slots,
     search_lab_equipment,
     search_lab_policies,
     search_open_labs,
@@ -49,6 +50,7 @@ AI_TOOLS = [
     get_my_reservation,
     prepare_cancel_reservation,
     search_lab_policies,
+    recommend_reservation_slots,
 ]
 
 LOCAL_ONLY_TOOLS = [
@@ -57,6 +59,7 @@ LOCAL_ONLY_TOOLS = [
     get_my_reservation,
     prepare_cancel_reservation,
     search_lab_policies,
+    recommend_reservation_slots,
 ]
 
 MAX_HISTORY_TURNS = 6
@@ -64,6 +67,7 @@ MAX_HISTORY_TURNS = 6
 
 class ChatState(MessagesState):
     user_id: int
+    outbox_notices: list[str]
 
 
 @lru_cache(maxsize=1)
@@ -137,20 +141,42 @@ def build_pruned_messages(
 
 
 def _check_verified_id(request):
-    """确定性 ID 溯源护栏：带 ID 的工具调用必须来自本轮合法查询结果，防止模型编造或沿用历史 ID。"""
+    """确定性 ID 溯源护栏：带 ID 的工具调用必须来自本轮合法查询/规划结果，防止模型编造或沿用历史 ID。"""
     lookup_rules = {
-        "search_lab_equipment": ("lab_id", "search_open_labs", "labs"),
-        "get_lab_booked_slots": ("lab_id", "search_open_labs", "labs"),
+        "search_lab_equipment": (
+            "lab_id",
+            [
+                ("search_open_labs", "labs", "id"),
+                ("recommend_reservation_slots", "recommendations", "lab_id"),
+            ],
+        ),
+        "get_lab_booked_slots": (
+            "lab_id",
+            [
+                ("search_open_labs", "labs", "id"),
+                ("recommend_reservation_slots", "recommendations", "lab_id"),
+            ],
+        ),
         "get_equipment_booked_slots": (
             "equipment_id",
-            "search_lab_equipment",
-            "equipment",
+            [
+                ("search_lab_equipment", "equipment", "id"),
+                ("recommend_reservation_slots", "recommendations", "equipment_id"),
+            ],
         ),
-        "prepare_lab_reservation": ("lab_id", "search_open_labs", "labs"),
+        "prepare_lab_reservation": (
+            "lab_id",
+            [
+                ("search_open_labs", "labs", "id"),
+                ("recommend_reservation_slots", "recommendations", "lab_id"),
+            ],
+        ),
         "prepare_equipment_reservation": (
             "equipment_id",
-            "search_lab_equipment",
-            "equipment",
+            [
+                ("search_lab_equipment", "equipment", "id"),
+                ("recommend_reservation_slots", "recommendations", "equipment_id"),
+            ],
         ),
     }
     call = request.tool_call
@@ -158,20 +184,28 @@ def _check_verified_id(request):
     if rule is None:
         return None
 
-    id_field, lookup_tool, result_field = rule
+    id_field, sources = rule
+    source_map = {tool_name: (list_field, item_key) for tool_name, list_field, item_key in sources}
+    primary_lookup_tool = sources[0][0]
+
     verified_ids = set()
     for message in reversed(request.state["messages"]):
         if message.type == "human":
             break
         if not isinstance(message, ToolMessage):
             continue
-        if message.name != lookup_tool or message.status == "error":
+        if message.name not in source_map or message.status == "error":
             continue
         result = parse_tool_content_json(message.content)
         if not isinstance(result, dict) or "error" in result:
             continue
-        for item in result.get(result_field, []):
-            verified_ids.add(item["id"])
+        list_field, item_key = source_map[message.name]
+        for item in result.get(list_field, []):
+            if not isinstance(item, dict):
+                continue
+            val = item.get(item_key)
+            if type(val) is int:
+                verified_ids.add(val)
 
     requested_id = call["args"].get(id_field)
     if type(requested_id) is not int or requested_id not in verified_ids:
@@ -179,7 +213,7 @@ def _check_verified_id(request):
             content=json.dumps(
                 {
                     "error": f"{id_field} 尚未通过本轮查询核实，未执行此查询。",
-                    "next_step": f"请根据用户对话中的名称调用 {lookup_tool}，"
+                    "next_step": f"请根据用户对话中的名称调用 {primary_lookup_tool}，"
                     f"从查询结果取得真实 {id_field} 后再重试，不要猜测ID。",
                 },
                 ensure_ascii=False,
@@ -214,6 +248,13 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
         system_content = (
             SYSTEM_PROMPT + f"\n\n当前日期（中国标准时间）：{current_date}\n"
         )
+        notices = state.get("outbox_notices") or []
+        if notices:
+            system_content += (
+                "\n\n以下为后端已确认执行的最新真实业务结果（若尚未写入历史记录，请以本条为准）：\n"
+                + "\n---\n".join(notices)
+                + "\n"
+            )
         model_input_messages = [SystemMessage(content=system_content)]
         model_input_messages.extend(build_pruned_messages(state["messages"]))
         bound_model = get_base_chat_model().bind_tools(active_tools)

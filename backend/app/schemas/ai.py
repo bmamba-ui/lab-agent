@@ -23,8 +23,3 @@ class CreateSessionRequest(BaseModel):
 
 class RenameSessionRequest(BaseModel):
     title: str = Field(min_length=1, max_length=100)
-
-
-class UpdateDraftStatusRequest(BaseModel):
-    status: Literal["confirmed", "cancelled"]
-    receipt_content: str | None = Field(default=None, max_length=2000)

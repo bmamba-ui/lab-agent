@@ -320,7 +320,7 @@ async def run_single_case(
                         "status": m.status,
                         "has_error": has_error,
                         "guardrail_blocked": is_guardrail,
-                        "content_preview": str(m.content)[:260],
+                        "content_preview": str(m.content)[:1500],
                     }
                 )
 

@@ -40,7 +40,6 @@ from app.schemas.ai import (
     ChatRequest,
     CreateSessionRequest,
     RenameSessionRequest,
-    UpdateDraftStatusRequest,
 )
 from app.services.reservation_service import validate_reservation_rules
 from app.utils.time_utils import now_china
@@ -249,7 +248,9 @@ def _format_reservation_receipt(
 
 
 async def sync_pending_outbox_for_session(session_id: int) -> dict:
-    """将 MySQL 事务发件箱（Outbox）中未同步的权威回执按序补写到 LangGraph Checkpointer。"""
+    """将 MySQL 事务发件箱（Outbox）中未同步的权威回执按序补写到 LangGraph Checkpointer。
+    每条记录使用稳定消息 ID `outbox_{id}`，配合 LangGraph add_messages 幂等去重，防止重试产生重复记忆。
+    """
     with SessionLocal() as db:
         pending_rows = (
             db.query(AiCheckpointOutbox)
@@ -263,18 +264,22 @@ async def sync_pending_outbox_for_session(session_id: int) -> dict:
         items = [(row.id, row.thread_id, row.content) for row in pending_rows]
 
     if not items:
-        return {"synced": 0, "pending": 0}
+        return {"synced": 0, "pending": 0, "pending_contents": []}
 
     p_graph = agent_mod._persistent_graph
     if p_graph is None:
-        return {"synced": 0, "pending": len(items)}
+        return {
+            "synced": 0,
+            "pending": len(items),
+            "pending_contents": [c for _, _, c in items],
+        }
 
     synced_count = 0
-    for outbox_id, thread_id, content in items:
+    for idx, (outbox_id, thread_id, content) in enumerate(items):
         try:
             await p_graph.aupdate_state(
                 {"configurable": {"thread_id": thread_id}},
-                {"messages": [AIMessage(content=content)]},
+                {"messages": [AIMessage(id=f"outbox_{outbox_id}", content=content)]},
             )
         except Exception:
             logger.exception(
@@ -282,7 +287,12 @@ async def sync_pending_outbox_for_session(session_id: int) -> dict:
                 outbox_id,
                 thread_id,
             )
-            break
+            remaining = [c for _, _, c in items[idx:]]
+            return {
+                "synced": synced_count,
+                "pending": len(remaining),
+                "pending_contents": remaining,
+            }
 
         with SessionLocal() as db:
             row = db.get(AiCheckpointOutbox, outbox_id)
@@ -291,7 +301,35 @@ async def sync_pending_outbox_for_session(session_id: int) -> dict:
                 db.commit()
         synced_count += 1
 
-    return {"synced": synced_count, "pending": len(items) - synced_count}
+    return {"synced": synced_count, "pending": 0, "pending_contents": []}
+
+
+async def run_outbox_sync_loop(interval_seconds: int = 60):
+    """后台定时补偿任务：周期扫描全部未同步的 Outbox 记录，保证用户离开会话后也能最终一致。"""
+    while True:
+        try:
+            if agent_mod._persistent_graph is not None:
+                with SessionLocal() as db:
+                    rows = (
+                        db.query(AiCheckpointOutbox.session_id)
+                        .filter(AiCheckpointOutbox.synced == 0)
+                        .distinct()
+                        .all()
+                    )
+                    session_ids = [r[0] for r in rows]
+
+                for sid in session_ids:
+                    lock = _get_session_lock(sid)
+                    if lock.locked():
+                        continue
+                    async with lock:
+                        await sync_pending_outbox_for_session(sid)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("后台 Outbox 定时补偿任务异常")
+
+        await asyncio.sleep(interval_seconds)
 
 
 def _build_confirmed_response_from_outbox(
@@ -363,7 +401,10 @@ async def chat(data: ChatRequest, current_user: User = Depends(get_current_user)
 
     async def _run():
         if session_id is not None:
-            await sync_pending_outbox_for_session(session_id)
+            sync_res = await sync_pending_outbox_for_session(session_id)
+            graph_input["outbox_notices"] = sync_res["pending_contents"]
+        else:
+            graph_input["outbox_notices"] = []
         try:
             result = await target_graph.ainvoke(graph_input, config=graph_config)
         except GraphRecursionError:
@@ -423,7 +464,10 @@ async def chat_stream(
                 acquired = True
 
             if session_id is not None:
-                await sync_pending_outbox_for_session(session_id)
+                sync_res = await sync_pending_outbox_for_session(session_id)
+                graph_input["outbox_notices"] = sync_res["pending_contents"]
+            else:
+                graph_input["outbox_notices"] = []
 
             yield encode_sse({"type": "status", "message": "正在处理..."})
             has_text = False
@@ -480,6 +524,7 @@ async def chat_stream(
             result_data = build_chat_result(final_state)
             done_payload = {
                 "type": "done",
+                "content": result_data["content"],
                 "sources": result_data["sources"],
                 "toolSteps": result_data["toolSteps"],
                 "reservationDraft": result_data["reservationDraft"],
@@ -859,18 +904,3 @@ async def dismiss_draft(
             "checkpointSynced": sync_res["pending"] == 0,
         },
     )
-
-
-@router.put("/messages/{message_id}/draft-status")
-async def update_draft_status(
-    message_id: int,
-    data: UpdateDraftStatusRequest,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """兼容旧路由：不再信任客户端传入的 receipt_content，统一转交后端权威 confirm/dismiss 状态机。"""
-    if data.status == "confirmed":
-        return await confirm_draft(
-            message_id=message_id, db=db, current_user=current_user
-        )
-    return await dismiss_draft(message_id=message_id, db=db, current_user=current_user)

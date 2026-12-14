@@ -149,10 +149,18 @@ function handleStreamEvent(event, assistantMessage) {
   } else if (event.type === 'token') {
     assistantMessage.content += event.content
     assistantMessage.progressText = ''
-  } else if (event.type === 'tool_start' || event.type === 'tool_end') {
+  } else if (event.type === 'tool_start') {
+    // 若模型在调用工具前吐出了中间过渡语，工具启动时清空正文，确保气泡只保留最终回答
+    assistantMessage.content = ''
+    assistantMessage.progressText = event.message
+    assistantMessage.toolSteps.push(event.message)
+  } else if (event.type === 'tool_end') {
     assistantMessage.progressText = event.message
     assistantMessage.toolSteps.push(event.message)
   } else if (event.type === 'done') {
+    if (typeof event.content === 'string' && event.content) {
+      assistantMessage.content = event.content
+    }
     assistantMessage.progressText = ''
     assistantMessage.sources = event.sources || []
     assistantMessage.toolSteps = event.toolSteps || []
