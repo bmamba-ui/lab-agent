@@ -129,15 +129,20 @@ lab-agent/
 │   │   │   ├── agent.py                # 统一建图工厂、上下文裁剪、ID 护栏、MCP 与 PG Checkpointer
 │   │   │   └── prompts.py              # System Prompt 与工具中文展示标签
 │   │   ├── api/
-│   │   │   ├── ai.py                   # SSE 流式接口、会话 CRUD、权威草稿确认、推荐选方案、Outbox 补偿
+│   │   │   ├── ai.py                   # AI 路由聚合入口（Facade，向后兼容重导出）
+│   │   │   ├── ai_chat.py              # 普通对话与 SSE 流式对话（含 Trace 埋点）
+│   │   │   ├── ai_sessions.py          # 多会话 CRUD 与双库同步删除
+│   │   │   ├── ai_drafts.py            # 权威草稿确认/放弃状态机与推荐卡片一键选定
+│   │   │   ├── ai_meta.py              # 管理员可观测性监控与跨会话长期记忆接口
 │   │   │   ├── reservation.py          # 正式预约接口（InnoDB 行锁 + Idempotency-Key + 过期扫描）
-│   │   │   ├── equipment.py            # 设备管理（含未来预约调动保护）
+│   │   │   ├── equipment.py            # 设备管理（含行锁与未来预约调动保护）
 │   │   │   ├── lab.py / auth.py / user.py / dashboard.py / files.py
 │   │   ├── services/
+│   │   │   ├── ai_session_service.py   # 会话互斥锁、消息序列化与 Transactional Outbox 补偿引擎
 │   │   │   ├── reservation_service.py  # 单一事实来源预约规则校验与公共冲突查询
 │   │   │   ├── reservation_planner.py  # 确定性约束求解与区间求补智能规划引擎
 │   │   │   ├── ai_observability.py     # 全链路 TraceCollector 采集与指标聚合服务
-│   │   │   └── ai_memory_service.py    # 用户级跨会话长期记忆 CRUD 与自动沉淀服务
+│   │   │   └── ai_memory_service.py    # 用户级跨会话长期记忆 CRUD 与独立事务自动沉淀
 │   │   ├── models/                     # SQLAlchemy ORM（含 AiSession / AiMessage / AiCheckpointOutbox / AiTrace / AiUserMemory）
 │   │   ├── schemas/                    # Pydantic 请求与响应模型
 │   │   ├── utils/                      # JWT（UTC）、密码哈希、统一北京时间工具
@@ -146,20 +151,41 @@ lab-agent/
 │   │   ├── mcp_server.py               # FastMCP 公共只读/规划工具服务
 │   │   └── main.py                     # FastAPI 应用入口与 lifespan 后台任务编排
 │   ├── data/kb/                        # 10 份真实实验室管理规范与仪器操作手册（Markdown）
-│   ├── eval/                           # 41 题评测集、评测框架、消融实验与全套回归测试脚本
-│   ├── .env.example                    # 环境变量配置模板
+│   ├── tests/run_ci_tests.py           # 独立 SQLite + MemorySaver 隔离 CI 回归套件
+│   ├── eval/                           # 41 题评测集、评测框架、消融实验与集成回归脚本
+│   ├── Dockerfile                      # 后端容器构建文件
+│   ├── .env.example                    # 本地开发环境变量模板
 │   ├── requirements.txt                # 精确锁定的 Python 依赖清单
 │   └── run.py                          # Windows 兼容 Uvicorn 启动脚本（SelectorEventLoop）
-├── deploy/milvus/docker-compose.yaml   # Milvus Standalone + Etcd + MinIO 部署编排
+├── .github/workflows/ci.yml            # GitHub Actions 自动化 CI（后端编译/测试 + 前端构建）
+├── docker-compose.yml                  # 全栈一键部署（MySQL + PG16 + Milvus + 后端 + 前端 Nginx）
+├── .env.docker.example                 # 全栈 Docker 部署环境变量模板
+├── deploy/milvus/docker-compose.yaml   # 单独启动 Milvus 编排（本地开发用）
 └── frontend/                           # Vue 3 + Vite + Element Plus 前端工程
-    └── src/views/AiChatView.vue        # 多会话聊天、SSE 可视化、结构化推荐卡片与确认卡片
+    ├── Dockerfile / nginx.conf         # 前端多阶段构建与 SSE 反向代理配置
+    └── src/views/AiChatView.vue        # 多会话聊天、SSE、推荐卡片、偏好抽屉与确认卡片
 ```
 
 ---
 
-## 六、本地快速启动
+## 六、快速启动
 
-### 环境依赖
+### 方式 A：Docker Compose 全栈一键部署（推荐体验 / 服务器部署）
+```bash
+# 1. 复制并填写环境变量（至少填入 LLM_API_KEY 与强随机 JWT_SECRET_KEY）
+cp .env.docker.example .env.docker
+
+# 2. 一键构建并启动 MySQL + PostgreSQL 16 + Milvus + 后端 + 前端（Nginx SSE 代理）
+docker compose --env-file .env.docker up -d --build
+
+# 3. 首次初始化 10 份知识库向量索引
+docker compose exec backend python -c "from app.kb import rebuild_all_kb; print(rebuild_all_kb())"
+```
+启动后浏览器访问 `http://localhost:8080` 即可使用（前端 Nginx 已对 `/api/ai/chat/stream` 关闭缓冲以支持 SSE 逐字输出）。
+
+### 方式 B：本地开发启动
+
+#### 环境依赖
 - Python `3.11+`（推荐 `3.13`）
 - Node.js `22+`
 - MySQL `8.0+` / `9.x`（业务库）
@@ -204,7 +230,11 @@ Copy-Item backend\.env.example backend\.env
 ## 七、运行测试与评测
 
 ```powershell
-# 1. 本地确定性专项回归（无需外网 LLM）
+# 0. 全隔离 CI 回归测试（独立临时 SQLite + MemorySaver，零外部依赖，与 GitHub Actions 一致）
+.venv\Scripts\python.exe backend/tests/run_ci_tests.py
+
+# 1. 本地真实 MySQL/PG 专项集成回归（无需外网 LLM）
+.venv\Scripts\python.exe backend/eval/test_stage1_hardening.py
 .venv\Scripts\python.exe backend/eval/test_planner.py
 .venv\Scripts\python.exe backend/eval/test_task_state.py
 .venv\Scripts\python.exe backend/eval/test_consistency_fixes.py
