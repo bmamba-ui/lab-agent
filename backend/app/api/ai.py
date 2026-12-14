@@ -46,7 +46,7 @@ from app.schemas.ai import (
 from app.services.ai_memory_service import (
     clear_user_memory,
     get_user_memory,
-    learn_from_confirmed_reservation,
+    learn_from_confirmed_reservation_isolated,
     update_user_memory,
 )
 from app.services.ai_observability import (
@@ -508,6 +508,16 @@ async def chat(data: ChatRequest, current_user: User = Depends(get_current_user)
             graph_input["outbox_notices"] = []
         try:
             result = await target_graph.ainvoke(graph_input, config=graph_config)
+            result_data = build_chat_result(result)
+            collector.finalize_from_state(result, result_data)
+            if session_id is not None:
+                message_id = _save_assistant_message(session_id, result_data)
+                collector.message_id = message_id
+                result_data["sessionId"] = session_id
+                result_data["sessionTitle"] = session_title
+                result_data["messageId"] = message_id
+            result_data["traceId"] = collector.trace_id
+            return result_data
         except GraphRecursionError:
             collector.mark_error("GraphRecursionError")
             raise BusinessException(
@@ -519,20 +529,12 @@ async def chat(data: ChatRequest, current_user: User = Depends(get_current_user)
         except APIError as exc:
             collector.mark_error(f"APIError: {exc}")
             raise BusinessException(code=502, message="AI服务暂不可用，请稍后再试")
+        except BusinessException as exc:
+            collector.mark_error(exc.message)
+            raise
         except Exception as exc:
             collector.mark_error(f"{type(exc).__name__}: {exc}")
             raise
-
-        result_data = build_chat_result(result)
-        collector.finalize_from_state(result, result_data)
-        if session_id is not None:
-            message_id = _save_assistant_message(session_id, result_data)
-            collector.message_id = message_id
-            result_data["sessionId"] = session_id
-            result_data["sessionTitle"] = session_title
-            result_data["messageId"] = message_id
-        result_data["traceId"] = collector.trace_id
-        return result_data
 
     try:
         if lock is not None:
@@ -888,6 +890,24 @@ async def confirm_draft(
                 )
             return Response.success(message="操作已确认（幂等返回）", data=payload)
 
+        # 二次核实：若同一会话存在更新的 pending 草稿（如旧数据遗留），自动将当前旧草稿置为 superseded 并拦截
+        newer_pending = (
+            db.query(AiMessage.id)
+            .filter(
+                AiMessage.session_id == session.id,
+                AiMessage.draft_status == "pending",
+                AiMessage.id > msg.id,
+            )
+            .first()
+        )
+        if newer_pending is not None:
+            msg.draft_status = "superseded"
+            db.commit()
+            raise BusinessException(
+                code=400, message="该草稿已被更新后的新方案替代，请确认最新的预约卡片"
+            )
+
+        learn_payload: dict | None = None
         if res_draft is not None:
             idem_key = f"ai_msg_{msg.id}"
             existing_idem = (
@@ -928,6 +948,7 @@ async def confirm_draft(
                     start_time_str=str(res_draft["start_time"]),
                     end_time_str=str(res_draft["end_time"]),
                     remark=res_draft.get("remark", ""),
+                    min_capacity=res_draft.get("min_capacity"),
                     for_update=True,
                 )
                 reservation = Reservation(
@@ -955,15 +976,14 @@ async def confirm_draft(
             receipt = _format_reservation_receipt(
                 reservation, lab_name, eq_name, action="create"
             )
-            learn_from_confirmed_reservation(
-                db,
-                user_id=current_user.id,
-                lab_name=lab_name,
-                equipment_name=eq_name,
-                start_time=reservation.start_time,
-                end_time=reservation.end_time,
-                remark=reservation.remark,
-            )
+            learn_payload = {
+                "user_id": current_user.id,
+                "lab_name": lab_name,
+                "equipment_name": eq_name,
+                "start_time": reservation.start_time,
+                "end_time": reservation.end_time,
+                "remark": reservation.remark,
+            }
             success_msg = "预约提交成功，请等待审核"
         else:
             target_res_id = int(can_draft["reservation_id"])
@@ -1035,6 +1055,10 @@ async def confirm_draft(
         )
         session.update_time = now_china()
         db.commit()
+
+        # 长期记忆学习与预约核心事务解耦：独立事务静默执行，绝不拖垮已提交预约
+        if learn_payload is not None:
+            learn_from_confirmed_reservation_isolated(**learn_payload)
 
         sync_res = await sync_pending_outbox_for_session(session_id)
         with SessionLocal() as read_db:
@@ -1119,6 +1143,10 @@ async def dismiss_draft(
         session.update_time = now_china()
         db.commit()
 
+        # 长期记忆学习与预约核心事务解耦：独立事务静默执行，绝不拖垮已提交预约
+        if learn_payload is not None:
+            learn_from_confirmed_reservation_isolated(**learn_payload)
+
         sync_res = await sync_pending_outbox_for_session(session_id)
         return Response.success(
             message="草稿已放弃",
@@ -1162,7 +1190,8 @@ async def select_recommendation(
         if picked is None:
             raise BusinessException(code=404, message=f"未找到序号为 {data.rank} 的推荐方案")
 
-        # 实时复核当前数据库状态与冲突（与正式预约共用单一事实来源）
+        # 实时复核当前数据库状态与冲突（含原始人数约束，与正式预约共用单一事实来源）
+        req_min_capacity = picked.get("min_capacity")
         checked = validate_reservation_rules(
             db,
             lab_id=int(picked["lab_id"]),
@@ -1171,6 +1200,7 @@ async def select_recommendation(
             start_time_str=str(picked["start_time"]),
             end_time_str=str(picked["end_time"]),
             remark=data.remark,
+            min_capacity=req_min_capacity,
             for_update=False,
         )
 
@@ -1185,6 +1215,8 @@ async def select_recommendation(
         }
         if checked["equipment"] is not None:
             draft_dict["equipment_name"] = checked["equipment"].name
+        if req_min_capacity is not None:
+            draft_dict["min_capacity"] = req_min_capacity
 
         lines = [
             f"已为你选中推荐方案 {data.rank}，并实时核验当前可用，整理待确认资料如下：",

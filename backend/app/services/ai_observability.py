@@ -227,24 +227,30 @@ class TraceCollector:
         if rag_scores:
             self.rag_top_score = round(max(rag_scores), 4)
 
-        # 合并流式采集的 duration_ms/args_preview 与最终 ToolMessage 的精确状态
-        if self.tool_events and len(self.tool_events) == len(parsed_tools):
-            for ev, pt in zip(self.tool_events, parsed_tools):
-                ev["status"] = pt["status"]
-                ev["has_error"] = pt["has_error"]
-                ev["guardrail_blocked"] = pt["guardrail_blocked"]
-        elif not self.tool_events and parsed_tools:
+        # 以最终 ToolMessage 为权威基准对账工具轨迹，避免护栏提前拦截或并发乱序导致漏记
+        if parsed_tools:
+            stream_by_name: dict[str, list[dict[str, Any]]] = {}
+            for ev in self.tool_events:
+                stream_by_name.setdefault(str(ev.get("name", "")), []).append(ev)
+
+            reconciled: list[dict[str, Any]] = []
             for pt in parsed_tools:
-                self.tool_events.append(
+                matched_ev = None
+                if not pt["guardrail_blocked"]:
+                    bucket = stream_by_name.get(pt["name"])
+                    if bucket:
+                        matched_ev = bucket.pop(0)
+                reconciled.append(
                     {
                         "name": pt["name"],
-                        "duration_ms": 0.0,
+                        "duration_ms": matched_ev["duration_ms"] if matched_ev else 0.0,
                         "status": pt["status"],
                         "has_error": pt["has_error"],
                         "guardrail_blocked": pt["guardrail_blocked"],
-                        "args_preview": "",
+                        "args_preview": matched_ev["args_preview"] if matched_ev else "",
                     }
                 )
+            self.tool_events = reconciled
 
     def mark_error(self, message: str) -> None:
         self.status = "error"

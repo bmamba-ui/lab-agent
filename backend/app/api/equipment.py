@@ -102,14 +102,20 @@ def update_equipment(
     current_user: User = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    equipment = db.get(Equipment, equipment_id)
+    # 与预约提交保持一致的加锁顺序：先锁 Equipment 行，再对未结束预约走当前读 FOR UPDATE
+    equipment = (
+        db.query(Equipment)
+        .filter(Equipment.id == equipment_id)
+        .with_for_update()
+        .first()
+    )
     if equipment is None:
         raise BusinessException(code=404, message="设备不存在")
     changes = data.model_dump(exclude_none=True)
     lab_id = changes.get("lab_id", equipment.lab_id)
     name = changes.get("name", equipment.name)
     if lab_id != equipment.lab_id and has_future_active_equipment_reservations(
-        db, equipment_id
+        db, equipment_id, for_update=True
     ):
         raise BusinessException(
             code=400,

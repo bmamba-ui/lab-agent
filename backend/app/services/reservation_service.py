@@ -43,24 +43,24 @@ def build_active_resource_reservations_query(
     return query
 
 
-def has_future_active_equipment_reservations(db: Session, equipment_id: int) -> bool:
+def has_future_active_equipment_reservations(
+    db: Session, equipment_id: int, *, for_update: bool = False
+) -> bool:
     """检查设备是否存在尚未结束的待审核或已通过预约（用于拦截设备跨实验室调动）。"""
     now_dt = now_china()
     today_str = now_dt.strftime("%Y-%m-%d")
     now_hhmm = now_dt.strftime("%H:%M")
-    return (
-        db.query(Reservation.id)
-        .filter(
-            Reservation.equipment_id == equipment_id,
-            Reservation.status.in_([0, 1]),
-            or_(
-                Reservation.date > today_str,
-                and_(Reservation.date == today_str, Reservation.end_time > now_hhmm),
-            ),
-        )
-        .first()
-        is not None
+    query = db.query(Reservation.id).filter(
+        Reservation.equipment_id == equipment_id,
+        Reservation.status.in_([0, 1]),
+        or_(
+            Reservation.date > today_str,
+            and_(Reservation.date == today_str, Reservation.end_time > now_hhmm),
+        ),
     )
+    if for_update:
+        query = query.with_for_update()
+    return query.first() is not None
 
 
 def validate_reservation_rules(
@@ -72,6 +72,7 @@ def validate_reservation_rules(
     start_time_str: str,
     end_time_str: str,
     remark: str | None = "",
+    min_capacity: int | None = None,
     for_update: bool = False,
 ) -> dict:
     """预约全量公共业务校验（正式预约接口与 AI 草稿工具共用，确保单一事实来源）。
@@ -86,6 +87,11 @@ def validate_reservation_rules(
         raise BusinessException(code=404, message="实验室不存在")
     if lab.status != 1:
         raise BusinessException(code=404, message="实验室暂未开放，不能预约")
+    if min_capacity is not None and lab.capacity < min_capacity:
+        raise BusinessException(
+            code=400,
+            message=f"该实验室当前容纳人数（{lab.capacity}人）已不满足最低 {min_capacity} 人要求，请重新规划",
+        )
 
     # 2. 若预约设备，校验设备存在、归属、状态与数量（正式写入时锁 Equipment 行）
     equipment = None
@@ -171,4 +177,5 @@ def validate_reservation_rules(
         "start_time": norm_start,
         "end_time": norm_end,
         "remark": clean_remark,
+        "min_capacity": min_capacity,
     }

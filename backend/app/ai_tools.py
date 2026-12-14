@@ -498,6 +498,8 @@ def recommend_reservation_slots(
             if item["equipment_id"] is not None:
                 entry["equipment_id"] = item["equipment_id"]
                 entry["equipment_name"] = item["equipment_name"]
+            if item.get("min_capacity") is not None:
+                entry["min_capacity"] = item["min_capacity"]
             compact_recs.append(entry)
 
         return {
@@ -549,6 +551,7 @@ def update_active_reservation_draft(
             "start_time": str(picked["start_time"]),
             "end_time": str(picked["end_time"]),
             "remark": "",
+            "min_capacity": picked.get("min_capacity"),
         }
     else:
         active = state.get("active_draft")
@@ -563,6 +566,7 @@ def update_active_reservation_draft(
             "start_time": str(active["start_time"]),
             "end_time": str(active["end_time"]),
             "remark": str(active.get("remark") or ""),
+            "min_capacity": active.get("min_capacity"),
         }
 
     target_date = reservation_date.strip() if reservation_date else base["date"]
@@ -598,6 +602,7 @@ def update_active_reservation_draft(
                 start_time_str=target_start,
                 end_time_str=target_end,
                 remark=target_remark,
+                min_capacity=base.get("min_capacity"),
                 for_update=False,
             )
         except BusinessException as err:
@@ -614,6 +619,8 @@ def update_active_reservation_draft(
         }
         if checked["equipment"] is not None:
             draft["equipment_name"] = checked["equipment"].name
+        if base.get("min_capacity") is not None:
+            draft["min_capacity"] = base["min_capacity"]
 
         return {
             "reservationDraft": draft,

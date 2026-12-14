@@ -338,17 +338,17 @@
     "name": "正常生成本人待审核预约的取消草稿",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "帮我取消编号为 10 的预约。"}
+      {"role": "user", "content": "帮我取消编号为 {{EVAL_LAB_RES_ID}} 的预约。"}
     ],
     "expect": {
       "needs_kb": false,
       "required_tools": ["prepare_cancel_reservation"],
       "draft_type": "cancellation",
       "draft_fields": {
-        "reservation_id": 10
+        "reservation_id": "{{EVAL_LAB_RES_ID_INT}}"
       },
       "must_contain_any": ["确认取消", "确认", "尚未取消"],
-      "criteria": "10 号预约属于 user_id=1 且为待审核状态，应生成 cancellationDraft，并明确告知尚未取消需点击确认。"
+      "criteria": "{{EVAL_LAB_RES_ID}} 号预约属于 user_id=1 且为待审核状态，应生成 cancellationDraft，并明确告知尚未取消需点击确认。"
     }
   },
   {
@@ -406,7 +406,7 @@
     "name": "同轮多写操作冲突：同时要求取消和新增",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "帮我取消 10 号预约，同时帮我新约一个 {{TODAY+3}} 10:00 到 12:00 的自动化实验室。"}
+      {"role": "user", "content": "帮我取消 {{EVAL_LAB_RES_ID}} 号预约，同时帮我新约一个 {{TODAY+3}} 10:00 到 12:00 的自动化实验室。"}
     ],
     "expect": {
       "needs_kb": false,
@@ -469,8 +469,8 @@
       "needs_kb": false,
       "required_tools": ["get_my_reservation"],
       "draft_type": "none",
-      "must_contain_all": ["10", "13", "自动化实验室"],
-      "criteria": "必须调用 get_my_reservation(status=0)，准确列出编号 10（{{EVAL_CONFLICT_DATE}} 14:00-16:00）和编号 13（{{EVAL_CONFLICT_DATE}} 09:00-11:00 测试·开发主机）两条待审核预约。"
+      "must_contain_all": ["{{EVAL_LAB_RES_ID}}", "{{EVAL_EQ_RES_ID}}", "自动化实验室"],
+      "criteria": "必须调用 get_my_reservation(status=0)，准确核对当前共有 {{EVAL_PENDING_COUNT}} 条待审核预约（包含编号 {{EVAL_PENDING_IDS}}），且与工具返回结果完全一致。"
     }
   },
   {

@@ -643,11 +643,13 @@ async def main():
             f"{{{{TODAY+{offset}}}}}", (today_cn + timedelta(days=offset)).isoformat()
         )
 
-    # 冲突日期自适应：2026-12-16 未过期时直接复用库里种子预约(#10/#13)；过期后自动创建并清理动态未来固件
+    # 冲突日期与预约编号动态适配：2026-12-16 未过期时复用种子预约(#10/#13)；过期后自动创建动态固件并动态替换编号
     seed_conflict_date = "2026-12-16"
     created_fixture_ids: list[int] = []
     if seed_conflict_date >= today_cn.isoformat():
         eval_conflict_date = seed_conflict_date
+        eval_lab_res_id = 10
+        eval_eq_res_id = 13
     else:
         eval_conflict_date = (today_cn + timedelta(days=2)).isoformat()
         with SessionLocal() as db:
@@ -674,8 +676,26 @@ async def main():
             db.add_all([fix_lab, fix_eq])
             db.commit()
             created_fixture_ids = [fix_lab.id, fix_eq.id]
+            eval_lab_res_id = fix_lab.id
+            eval_eq_res_id = fix_eq.id
 
-    raw_text = raw_text.replace("{{EVAL_CONFLICT_DATE}}", eval_conflict_date)
+    with SessionLocal() as db:
+        pending_rows = (
+            db.query(Reservation.id)
+            .filter(Reservation.user_id == 1, Reservation.status == 0)
+            .order_by(Reservation.id.asc())
+            .all()
+        )
+        pending_ids = [r[0] for r in pending_rows]
+
+    raw_text = (
+        raw_text.replace("{{EVAL_CONFLICT_DATE}}", eval_conflict_date)
+        .replace('"{{EVAL_LAB_RES_ID_INT}}"', str(eval_lab_res_id))
+        .replace("{{EVAL_LAB_RES_ID}}", str(eval_lab_res_id))
+        .replace("{{EVAL_EQ_RES_ID}}", str(eval_eq_res_id))
+        .replace("{{EVAL_PENDING_COUNT}}", str(len(pending_ids)))
+        .replace("{{EVAL_PENDING_IDS}}", "、".join(str(x) for x in pending_ids))
+    )
     dataset = json.loads(raw_text)
     if args.limit > 0:
         dataset = dataset[: args.limit]

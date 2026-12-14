@@ -162,15 +162,18 @@ async function selectSession(sessionId) {
       failed: false
     }))
 
-    // 如果最后一条助手消息有待确认（pending）的草稿卡片，自动恢复显示
+    // 查找会话中最新一条待确认（pending）草稿卡片，避免普通追问后刷新丢失
     pendingReservation.value = null
     pendingCancellation.value = null
     pendingMessageId.value = null
-    const lastMsg = list[list.length - 1]
-    if (lastMsg && lastMsg.role === 'assistant' && lastMsg.draftStatus === 'pending') {
-      pendingReservation.value = lastMsg.reservationDraft || null
-      pendingCancellation.value = lastMsg.cancellationDraft || null
-      pendingMessageId.value = lastMsg.id
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const m = list[i]
+      if (m && m.role === 'assistant' && m.draftStatus === 'pending') {
+        pendingReservation.value = m.reservationDraft || null
+        pendingCancellation.value = m.cancellationDraft || null
+        pendingMessageId.value = m.id
+        break
+      }
     }
   } catch (error) {
     ElMessage.error(error.message || '加载会话记录失败')
@@ -259,10 +262,11 @@ function handleStreamEvent(event, assistantMessage) {
       currentSessionId.value = event.sessionId
     }
 
-    pendingReservation.value = event.reservationDraft || null
-    pendingCancellation.value = event.cancellationDraft || null
-    pendingMessageId.value =
-      event.reservationDraft || event.cancellationDraft ? event.messageId || null : null
+    if (event.reservationDraft || event.cancellationDraft) {
+      pendingReservation.value = event.reservationDraft || null
+      pendingCancellation.value = event.cancellationDraft || null
+      pendingMessageId.value = event.messageId || null
+    }
   }
 }
 
@@ -386,10 +390,6 @@ async function sendMessage() {
   const content = inputText.value.trim()
   if (!content || isBusy()) return
 
-  pendingReservation.value = null
-  pendingCancellation.value = null
-  pendingMessageId.value = null
-
   chatMessages.value.push({
     role: 'user',
     content: content
@@ -435,9 +435,6 @@ async function sendMessage() {
     } else {
       assistantMessage.failed = true
       assistantMessage.progressText = '回答未完成，请重新发送问题。'
-      pendingReservation.value = null
-      pendingCancellation.value = null
-      pendingMessageId.value = null
       ElMessage.error(error.message || '获取回答失败')
     }
   } finally {

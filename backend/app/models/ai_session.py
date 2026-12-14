@@ -134,7 +134,7 @@ class AiCheckpointOutbox(Base):
 
 
 def ensure_ai_schema_columns(bind_engine) -> None:
-    """幂等补齐增量列（兼容已有 MySQL 库与 SQLite 内存测试库）。"""
+    """幂等补齐增量列并清理旧版遗留的同会话重复 pending 草稿（兼容 MySQL 与 SQLite）。"""
     inspector = inspect(bind_engine)
     if inspector.has_table("ai_messages"):
         cols = {col["name"] for col in inspector.get_columns("ai_messages")}
@@ -142,6 +142,26 @@ def ensure_ai_schema_columns(bind_engine) -> None:
             with bind_engine.begin() as conn:
                 conn.execute(
                     text("ALTER TABLE ai_messages ADD COLUMN recommendations_json TEXT NULL")
+                )
+        # 清理历史遗留的同会话多条 pending 草稿：每个会话只保留最新一条 pending，其余置为 superseded
+        with bind_engine.begin() as conn:
+            dup_sessions = conn.execute(
+                text(
+                    "SELECT session_id, MAX(id) AS latest_id "
+                    "FROM ai_messages "
+                    "WHERE draft_status = 'pending' "
+                    "GROUP BY session_id "
+                    "HAVING COUNT(*) > 1"
+                )
+            ).fetchall()
+            for session_id, latest_id in dup_sessions:
+                conn.execute(
+                    text(
+                        "UPDATE ai_messages "
+                        "SET draft_status = 'superseded' "
+                        "WHERE session_id = :sid AND draft_status = 'pending' AND id < :lid"
+                    ),
+                    {"sid": session_id, "lid": latest_id},
                 )
     if inspector.has_table("ai_checkpoint_outbox"):
         ob_cols = {col["name"] for col in inspector.get_columns("ai_checkpoint_outbox")}

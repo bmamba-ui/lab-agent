@@ -9,13 +9,18 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 from typing import Any
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.common.exception import BusinessException
+from app.database import SessionLocal
 from app.models.ai_memory import AiUserMemory
 from app.utils.time_utils import now_china
+
+logger = logging.getLogger("uvicorn.error")
 
 
 def _clean_opt_str(value: str | None, max_len: int) -> str | None:
@@ -144,7 +149,9 @@ def learn_from_confirmed_reservation(
     end_time: str,
     remark: str | None,
 ) -> None:
-    """在用户确认提交预约后，静默沉淀常用偏好（仅当 enabled=1 且 auto_learn=1）。"""
+    """在用户确认提交预约后，静默补全空缺的常用偏好（仅当 enabled=1 且 auto_learn=1）。
+    不覆盖用户已手动填写或已有记录的偏好，防止一次性临时预约破坏长期习惯。
+    """
     row = db.query(AiUserMemory).filter(AiUserMemory.user_id == user_id).first()
     if row is None:
         row = AiUserMemory(user_id=user_id, enabled=1, auto_learn=1)
@@ -152,31 +159,67 @@ def learn_from_confirmed_reservation(
     if not row.enabled or not row.auto_learn:
         return
 
-    if lab_name and lab_name.strip():
+    if not row.preferred_lab and lab_name and lab_name.strip():
         row.preferred_lab = lab_name.strip()[:100]
-    if equipment_name and equipment_name.strip():
+    if not row.preferred_equipment and equipment_name and equipment_name.strip():
         row.preferred_equipment = equipment_name.strip()[:100]
 
     try:
         s_dt = datetime.strptime(start_time.strip(), "%H:%M")
         e_dt = datetime.strptime(end_time.strip(), "%H:%M")
         dur = int((e_dt - s_dt).total_seconds() // 60)
-        if 30 <= dur <= 480:
+        if row.usual_duration is None and 30 <= dur <= 480:
             row.usual_duration = dur
-        if s_dt.hour < 12:
-            period = f"上午({start_time}-{end_time})"
-        elif s_dt.hour < 18:
-            period = f"下午({start_time}-{end_time})"
-        else:
-            period = f"晚上({start_time}-{end_time})"
-        row.preferred_period = period[:32]
+        if not row.preferred_period:
+            if s_dt.hour < 12:
+                period = f"上午({start_time}-{end_time})"
+            elif s_dt.hour < 18:
+                period = f"下午({start_time}-{end_time})"
+            else:
+                period = f"晚上({start_time}-{end_time})"
+            row.preferred_period = period[:32]
     except ValueError:
         pass
 
-    if remark and remark.strip():
+    if not row.default_remark and remark and remark.strip():
         row.default_remark = remark.strip()[:200]
 
     row.update_time = now_china()
+
+
+def learn_from_confirmed_reservation_isolated(
+    *,
+    user_id: int,
+    lab_name: str | None,
+    equipment_name: str | None,
+    start_time: str,
+    end_time: str,
+    remark: str | None,
+) -> bool:
+    """独立事务异步/解耦执行长期记忆学习：含并发首建唯一键重试，任何异常绝不影响已提交的预约。"""
+    for attempt in range(2):
+        try:
+            with SessionLocal() as mem_db:
+                learn_from_confirmed_reservation(
+                    mem_db,
+                    user_id=user_id,
+                    lab_name=lab_name,
+                    equipment_name=equipment_name,
+                    start_time=start_time,
+                    end_time=end_time,
+                    remark=remark,
+                )
+                mem_db.commit()
+                return True
+        except IntegrityError:
+            if attempt == 0:
+                continue
+            logger.exception("并发写入长期记忆唯一键冲突，已跳过: user_id=%s", user_id)
+            return False
+        except Exception:
+            logger.exception("独立事务更新长期记忆失败（不影响预约提交）: user_id=%s", user_id)
+            return False
+    return False
 
 
 def format_user_memory_context(memory: dict[str, Any] | None) -> str:

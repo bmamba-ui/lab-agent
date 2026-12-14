@@ -408,6 +408,7 @@ def plan_reservation_slots(
                 "free_window": f"{_from_minutes(fw[0])}-{_from_minutes(fw[1])}",
                 "exact_match": exact_match,
                 "time_shift_minutes": shift_min,
+                "min_capacity": min_capacity,
                 "match_reason": "；".join(reasons),
             }
             scored_candidates.append((sort_key, item))
