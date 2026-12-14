@@ -9,6 +9,7 @@ from app.dependencies.auth import get_current_admin, get_current_user
 from app.models.equipment import Equipment
 from app.models.lab import Lab
 from app.models.user import User
+from app.services.reservation_service import has_future_active_equipment_reservations
 from app.schemas.equipment import (
     EquipmentCreateRequest,
     EquipmentResponse,
@@ -107,6 +108,13 @@ def update_equipment(
     changes = data.model_dump(exclude_none=True)
     lab_id = changes.get("lab_id", equipment.lab_id)
     name = changes.get("name", equipment.name)
+    if lab_id != equipment.lab_id and has_future_active_equipment_reservations(
+        db, equipment_id
+    ):
+        raise BusinessException(
+            code=400,
+            message="该设备存在未结束的待审核或已通过预约，暂不能调动至其他实验室",
+        )
     lab = check_lab_and_name(db, lab_id, name, equipment_id)
     for field, value in changes.items():
         setattr(equipment, field, value)

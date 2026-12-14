@@ -5,7 +5,10 @@ from app.database import SessionLocal
 from app.models.lab import Lab
 from app.models.equipment import Equipment
 from app.models.reservation import Reservation
-from app.services.reservation_service import validate_reservation_rules
+from app.services.reservation_service import (
+    build_active_resource_reservations_query,
+    validate_reservation_rules,
+)
 from app.services.reservation_planner import plan_reservation_slots
 from typing import Literal
 from sqlalchemy.orm import joinedload
@@ -131,13 +134,11 @@ def get_lab_booked_slots(lab_id: int, reservation_date: str) -> dict:
         if lab is None:
             return {"error": "未找到对应的开放实验室"}
         reservations = (
-            db.query(Reservation)
-            .filter(
-                Reservation.lab_id == lab_id,
-                Reservation.date == day,
-                # 预约实验室的预约记录也找出来
-                Reservation.equipment_id.is_(None),
-                Reservation.status.in_([0, 1]),
+            build_active_resource_reservations_query(
+                db,
+                lab_id=lab_id,
+                equipment_id=None,
+                reservation_date=day,
             )
             .order_by(Reservation.start_time.asc())
             .all()
@@ -194,12 +195,11 @@ def get_equipment_booked_slots(
             return {"error": "设备所属实验室当前未开放"}
 
         reservations = (
-            db.query(Reservation)
-            .filter(
-                Reservation.lab_id == lab.id,
-                Reservation.equipment_id == equipment.id,
-                Reservation.date == day,
-                Reservation.status.in_([0, 1]),
+            build_active_resource_reservations_query(
+                db,
+                lab_id=lab.id,
+                equipment_id=equipment.id,
+                reservation_date=day,
             )
             .order_by(Reservation.start_time.asc())
             .all()

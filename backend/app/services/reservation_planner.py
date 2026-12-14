@@ -243,9 +243,9 @@ def plan_reservation_slots(
     lab_map = {lab.id: lab for lab in labs}
     lab_ids = list(lab_map.keys())
 
-    # 3. 按模式准备资源列表与占用映射（严格隔离实验室预约与设备预约）
+    # 3. 按模式准备资源列表与占用映射（严格隔离实验室预约与设备预约；设备按 equipment_id 维度归集，不受调动影响）
     resources: list[tuple[Lab, Equipment | None]] = []
-    booked_map: dict[tuple[int, int | None], list[tuple[int, int]]] = {}
+    booked_map: dict[tuple[str, int], list[tuple[int, int]]] = {}
 
     if resource_type == "lab":
         resources = [(lab, None) for lab in labs]
@@ -265,7 +265,7 @@ def plan_reservation_slots(
                 e_min = _parse_hhmm(r.end_time, "占用结束时间")
             except BusinessException:
                 continue
-            booked_map.setdefault((r.lab_id, None), []).append((s_min, e_min))
+            booked_map.setdefault(("lab", r.lab_id), []).append((s_min, e_min))
     else:
         eq_query = db.query(Equipment).filter(
             Equipment.lab_id.in_(lab_ids),
@@ -302,7 +302,7 @@ def plan_reservation_slots(
                 e_min = _parse_hhmm(r.end_time, "占用结束时间")
             except BusinessException:
                 continue
-            booked_map.setdefault((r.lab_id, r.equipment_id), []).append((s_min, e_min))
+            booked_map.setdefault(("equipment", r.equipment_id), []).append((s_min, e_min))
 
     # 4. 对每个候选资源执行精确区间求补与候选时段提取
     scored_candidates: list[tuple[tuple, dict]] = []
@@ -328,7 +328,7 @@ def plan_reservation_slots(
         if win_end - win_start < duration_minutes:
             continue
 
-        key = (lab.id, eq.id if eq is not None else None)
+        key = ("equipment", eq.id) if eq is not None else ("lab", lab.id)
         booked = booked_map.get(key, [])
         free_windows = _subtract_intervals(win_start, win_end, booked)
         if not free_windows:

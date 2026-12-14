@@ -1,10 +1,66 @@
 from datetime import datetime
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, or_
+from sqlalchemy.orm import Query, Session
 from app.common.exception import BusinessException
 from app.models.equipment import Equipment
 from app.models.lab import Lab
 from app.models.reservation import Reservation
 from app.utils.time_utils import now_china
+
+
+def build_active_resource_reservations_query(
+    db: Session,
+    *,
+    lab_id: int | None,
+    equipment_id: int | None,
+    reservation_date: str,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    for_update: bool = False,
+) -> Query:
+    """统一的资源有效占用查询（正式预约校验、AI 占用查询、智能规划共用单一规则）：
+    - 设备预约：仅按 equipment_id + 日期 + 有效状态(0/1) 判断，防止设备跨实验室调动后遗漏历史预约；
+    - 仅实验室预约：按 lab_id + equipment_id IS NULL + 日期 + 有效状态(0/1) 判断。
+    """
+    query = db.query(Reservation).filter(
+        Reservation.date == reservation_date,
+        Reservation.status.in_([0, 1]),
+    )
+    if equipment_id is not None:
+        query = query.filter(Reservation.equipment_id == equipment_id)
+    else:
+        query = query.filter(
+            Reservation.lab_id == lab_id,
+            Reservation.equipment_id.is_(None),
+        )
+    if start_time is not None and end_time is not None:
+        query = query.filter(
+            Reservation.start_time < end_time,
+            Reservation.end_time > start_time,
+        )
+    if for_update:
+        query = query.with_for_update()
+    return query
+
+
+def has_future_active_equipment_reservations(db: Session, equipment_id: int) -> bool:
+    """检查设备是否存在尚未结束的待审核或已通过预约（用于拦截设备跨实验室调动）。"""
+    now_dt = now_china()
+    today_str = now_dt.strftime("%Y-%m-%d")
+    now_hhmm = now_dt.strftime("%H:%M")
+    return (
+        db.query(Reservation.id)
+        .filter(
+            Reservation.equipment_id == equipment_id,
+            Reservation.status.in_([0, 1]),
+            or_(
+                Reservation.date > today_str,
+                and_(Reservation.date == today_str, Reservation.end_time > now_hhmm),
+            ),
+        )
+        .first()
+        is not None
+    )
 
 
 def validate_reservation_rules(
@@ -89,23 +145,16 @@ def validate_reservation_rules(
             code=400, message=f"实验室在 {lab.close_time} 关闭，请提前结束"
         )
 
-    # 5. 校验时段冲突（实验室与设备分别判断；正式写入时走当前读 FOR UPDATE）
-    conflict_query = db.query(Reservation).filter(
-        Reservation.lab_id == lab.id,
-        Reservation.date == norm_date,
-        Reservation.status.in_([0, 1]),
+    # 5. 校验时段冲突（统一走公共冲突查询；设备按 equipment_id 判断，正式写入走当前读 FOR UPDATE）
+    conflict_query = build_active_resource_reservations_query(
+        db,
+        lab_id=lab.id,
+        equipment_id=equipment_id,
+        reservation_date=norm_date,
+        start_time=norm_start,
+        end_time=norm_end,
+        for_update=for_update,
     )
-    if equipment_id is None:
-        conflict_query = conflict_query.filter(Reservation.equipment_id.is_(None))
-    else:
-        conflict_query = conflict_query.filter(Reservation.equipment_id == equipment_id)
-
-    conflict_query = conflict_query.filter(
-        Reservation.start_time < norm_end,
-        Reservation.end_time > norm_start,
-    )
-    if for_update:
-        conflict_query = conflict_query.with_for_update()
 
     if conflict_query.first() is not None:
         raise BusinessException(code=400, message="该时段已被预约，请选择其他时间")

@@ -59,7 +59,6 @@ LOCAL_ONLY_TOOLS = [
     get_my_reservation,
     prepare_cancel_reservation,
     search_lab_policies,
-    recommend_reservation_slots,
 ]
 
 MAX_HISTORY_TURNS = 6
@@ -67,7 +66,7 @@ MAX_HISTORY_TURNS = 6
 
 class ChatState(MessagesState):
     user_id: int
-    outbox_notices: list[str]
+    outbox_notices: list[dict[str, str] | str]
 
 
 @lru_cache(maxsize=1)
@@ -242,6 +241,15 @@ async def arun_tool_with_verified_id(request, execute):
 def build_agent_graph(tools: list | None = None, checkpointer=None):
     """唯一统一的 LangGraph 建图工厂：同时支持无状态评测图与持久化（本地/MCP 混合）生产图。"""
     active_tools = tools if tools is not None else AI_TOOLS
+    seen_names: set[str] = set()
+    dup_names: list[str] = []
+    for t in active_tools:
+        t_name = getattr(t, "name", None) or getattr(t, "__name__", str(t))
+        if t_name in seen_names:
+            dup_names.append(t_name)
+        seen_names.add(t_name)
+    if dup_names:
+        raise ValueError(f"检测到重复注册的 Agent 工具: {dup_names}")
 
     async def _chat_node(state: ChatState):
         current_date = today_china_str()
@@ -250,11 +258,28 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
         )
         notices = state.get("outbox_notices") or []
         if notices:
-            system_content += (
-                "\n\n以下为后端已确认执行的最新真实业务结果（若尚未写入历史记录，请以本条为准）：\n"
-                + "\n---\n".join(notices)
-                + "\n"
-            )
+            existing_ids = {
+                getattr(m, "id", None)
+                for m in state["messages"]
+                if getattr(m, "id", None)
+            }
+            deduped_texts: list[str] = []
+            for item in notices:
+                if isinstance(item, dict):
+                    oid = item.get("id")
+                    if oid and oid in existing_ids:
+                        continue
+                    text = str(item.get("content", "")).strip()
+                    if text:
+                        deduped_texts.append(text)
+                elif isinstance(item, str) and item.strip():
+                    deduped_texts.append(item.strip())
+            if deduped_texts:
+                system_content += (
+                    "\n\n以下为后端已确认执行的最新真实业务结果（若尚未写入历史记录，请以本条为准）：\n"
+                    + "\n---\n".join(deduped_texts)
+                    + "\n"
+                )
         model_input_messages = [SystemMessage(content=system_content)]
         model_input_messages.extend(build_pruned_messages(state["messages"]))
         bound_model = get_base_chat_model().bind_tools(active_tools)
