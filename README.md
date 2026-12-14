@@ -8,7 +8,7 @@
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16_Checkpointer-4169E1?logo=postgresql&logoColor=white)
 ![MySQL](https://img.shields.io/badge/MySQL-9.7_Business_DB-4479A1?logo=mysql&logoColor=white)
 
-面向高校实验室资源管理与预约场景的全栈 AI Agent 平台。系统不仅覆盖实验室/设备管理、预约审批与数据看板等完整业务闭环，更围绕 **可控 Agent 工程化落地** 进行了深度打磨：涵盖 **Agentic RAG 三段式检索漏斗**、**Neuro-Symbolic 智能预约规划与交互式推荐卡片**、**确定性 ID 溯源护栏与 MCP 协议解耦**、**PostgreSQL + MySQL 双库会话持久化与 Transactional Outbox 幂等记忆同步**，以及 **InnoDB 行级悲观锁防超订**与 **9 维度 41 题自动化评测体系**。
+面向高校实验室资源管理与预约场景的全栈 AI Agent 平台。系统覆盖实验室/设备管理、预约审批与数据看板等完整业务闭环，并围绕 **生产级可控 Agent 工程化落地** 进行了系统性构建：涵盖 **Agentic RAG 三段式检索漏斗**、**Neuro-Symbolic 智能预约规划与交互式推荐卡片**、**显式多轮任务状态管理**、**用户级跨会话长期记忆**、**轻量级全链路可观测性监控**、**确定性 ID 溯源护栏与 FastMCP 解耦**、**PostgreSQL + MySQL 双库持久化与 Transactional Outbox 幂等补偿**，以及 **InnoDB 行级悲观锁防超订**与 **9 维度 41 题自动化评测体系**。
 
 ---
 
@@ -23,19 +23,21 @@
    - 针对“跨室找可用 RTX4090”“按人数找空闲实验室”“时段冲突找最近备选”等开放式约束场景，采用 **LLM 提取约束 + 确定性区间求补引擎**（[reservation_planner.py](backend/app/services/reservation_planner.py)），单次批量查询零 N+1，支持当天分钟级回退与多目标可解释排序（时间偏移最小 → 容量最贴合 → 当天更不拥挤），与正式预约共用单一事实来源校验服务。
    - 前端将规划方案渲染为可一键点击的**结构化推荐卡片**，用户点击「选择此方案」后经 `POST /api/ai/messages/{id}/select-recommendation` 实时复核可用性并 **0 LLM 开销**直接生成权威待确认草稿卡片。
 
-3. **确定性防幻觉护栏 + 标准 MCP 协议解耦**
-   - 在 LangGraph `ToolNode` 的 `awrap_tool_call` 中实现**确定性 ID 溯源护栏**：强制校验传入的 `lab_id` / `equipment_id` 必须来自本轮合法查询或规划结果，拦截历史误导 ID 与幻觉编造并引导模型自动重试自愈。
-   - 涉及本人数据的工具通过 `ToolRuntime` 由服务端注入 JWT `user_id`，彻底隔离越权风险。
-   - 按安全与资源边界将 5 个公共只读/规划工具抽离为标准 **FastMCP Server**（[mcp_server.py](backend/app/mcp_server.py)），经 `langchain-mcp-adapters` 动态发现并支持无缝降级。
+3. **显式多轮任务状态管理（Working Memory）**
+   - 在 LangGraph `ChatState` 中维护显式任务状态（`active_task`、`active_draft`、`recommendations`、`constraints`），编排图扩展为 `START → chat → tools → sync_task_state → chat`，由零 LLM 开销的确定性后置节点自动同步状态至 PostgreSQL Checkpointer。
+   - 提供 `update_active_reservation_draft` 工具，支持从推荐方案直选（`recommendation_rank`）、确定性时间平移（如“往后推半小时”→ `shift_minutes=30`）与备注增量修改；**前端点击推荐卡片与聊天打字修改共享同一份状态**，旧待确认草稿自动标记 `superseded` 防止误确认。
 
-4. **双库分层持久化 + 权威草稿状态机 + Transactional Outbox 记忆同步**
-   - **PostgreSQL 16**（LangGraph 官方 `AsyncPostgresSaver` 连接池）保存 Agent 执行态 Checkpoint；**MySQL** 保存核心业务数据、`ai_sessions` / `ai_messages` 会话鉴权与前端视图、以及 `ai_checkpoint_outbox` 事务发件箱。
-   - 设计**视图级上下文裁剪**（保留完整存档，发给模型前成对剥离历史工具消息并维持 6 轮滑动窗口），6 轮长对话压测单次 LLM 输入 Token 降低 **36.1%**（`7,171 → 4,582`）。
-   - 所有确认/放弃操作收敛至后端单事务状态机（`confirm-draft` / `dismiss-draft`，禁止逆转），并结合 **统一会话锁 + 固定消息 ID（`outbox_{id}`）消费幂等 + 会话前即时补偿 + 60s 后台巡检 + 持续故障上下文兜底去重** 保障业务数据与 Agent 记忆最终一致。
+4. **用户级跨会话长期记忆（Long-Term Memory）**
+   - 新增按 `user_id` 强隔离的 `ai_user_memories` 偏好画像表，支持在 AI 助手「偏好记忆」抽屉或对话内 `manage_user_memory` 工具随时查看、修改、启停与一键清空；用户确认提交预约时自动沉淀常用实验室、设备、时段与时长。
+   - 严守安全边界：偏好关闭或为空时零额外 Token 注入；新会话引用“老时间/上次那个设备”时仅作偏好提示，预约前仍强制实时核验资源与冲突。
 
-5. **高并发一致性与端到端工程保障**
-   - 预约提交采用 **MySQL InnoDB 资源粒度行级悲观锁（`SELECT ... FOR UPDATE`）+ 当前读冲突校验**（5 并发抢约精确 1 成功 4 拦截，零超订），设备冲突严格按 `equipment_id` 维度判定并拦截带未结束预约的跨实验室调动。
-   - 支持基于 `Idempotency-Key` 的事务级幂等防重；离线模型缓存预热与单次集合加载将冷启动与并发检索毛刺降低 90%+。
+5. **轻量级 Agent 全链路可观测性**
+   - 内置 `ai_traces` 链路表与零侵入 `TraceCollector`（采集异常静默降级不阻塞对话），自动记录每次请求的 `trace_id`、TTFT、总耗时、LLM 调用次数、Token、工具耗时与报错、确定性护栏命中、RAG 检索质量及草稿产出。
+   - 提供管理员专用聚合接口（`GET /api/ai/observability/summary` & `/traces`）与工作台可视化面板，实时监控 P50/P95 延迟、草稿确认率/放弃率/迭代数与 Outbox 同步积压。
+
+6. **确定性护栏、MCP 解耦、双库 Outbox 与高并发一致性**
+   - LangGraph `ToolNode` `awrap_tool_call` 实现**确定性 ID 溯源护栏**；5 个公共只读/规划工具抽离为标准 **FastMCP Server**（共 12 个唯一工具）；视图级上下文裁剪使 6 轮压测单次输入 Token 降 **36.1%**。
+   - 预约提交采用 **InnoDB 资源粒度行级悲观锁 + 当前读冲突校验**（设备按 `equipment_id` 判冲突并拦截带未来预约的跨室调动）与 `Idempotency-Key` 幂等防重；草稿确认走统一会话锁 + 单向状态机 + **Transactional Outbox**（固定消息 ID `outbox_{id}` + `state_patch_json` 原子清状态 + 60s 后台补偿 + 去重上下文兜底）。
 
 ---
 
@@ -43,22 +45,23 @@
 
 ```mermaid
 flowchart LR
-    U["Vue 3 前端\n多会话栏 / SSE流式 / 推荐卡片 / 确认卡片"] -->|"JWT + 单句消息 / 卡片动作"| API["FastAPI 后端"]
+    U["Vue 3 前端\n多会话栏 / SSE / 推荐卡片 / 偏好抽屉 / 监控面板"] -->|"JWT + 单句消息 / 卡片动作"| API["FastAPI 后端"]
 
     subgraph Agent["LangGraph Agent 引擎 (backend/app/ai)"]
-        Chat["chat 节点\n视图级上下文裁剪 + 模型绑定缓存"]
+        Chat["chat 节点\n上下文裁剪 + 工作记忆 + 长期偏好"]
         Tools["ToolNode\n异步确定性ID护栏 awrap_tool_call"]
-        Chat <--> Tools
+        Sync["sync_task_state\n确定性任务状态同步节点"]
+        Chat --> Tools --> Sync --> Chat
     end
 
-    API -->|"会话归属鉴权 + 统一会话互斥锁"| Agent
-    Agent <-->|"Checkpointer 运行态存档"| PG[("PostgreSQL 16\nAsyncPostgresSaver")]
+    API -->|"会话鉴权 + 统一会话锁 + TraceCollector"| Agent
+    Agent <-->|"Checkpointer + Working Memory"| PG[("PostgreSQL 16\nAsyncPostgresSaver")]
     Tools -->|"5个公共只读/规划工具\nFastMCP stdio 协议"| MCP["FastMCP Server\nmcp_server.py"]
     Tools -->|"search_lab_policies\nDense+BM25+RRF+Rerank"| MV[("Milvus 向量库\n10份手册 / 39章节块")]
-    MCP --> DB[("MySQL 9.7\n业务表 / 会话视图 / 幂等 / Outbox")]
-    Tools -->|"5个鉴权/草稿/检索工具"| DB
-    API -->|"权威状态机 + InnoDB行锁 + Outbox事务"| DB
-    DB -.->|"固定ID outbox_{id} 幂等补偿\n会话前 + 60s后台 + 去重上下文兜底"| PG
+    MCP --> DB[("MySQL 9.7\n业务 / 会话 / Outbox / Traces / Memory")]
+    Tools -->|"7个鉴权/草稿/记忆/检索工具"| DB
+    API -->|"权威状态机 + 行锁 + 自动学偏好 + Trace落库"| DB
+    DB -.->|"固定ID outbox_{id} + state_patch_json\n会话前 + 60s后台 + 去重兜底"| PG
 ```
 
 ---
@@ -67,9 +70,9 @@ flowchart LR
 
 | 模块 | 主要能力 |
 |---|---|
-| **AI 智能助手** | 多会话创建/重命名/删除（双库同步清理）、SSE 流式输出与停止生成、按需规章手册问答与章节溯源、多跳实验室/设备/占用查询、约束求解式智能预约规划、交互式推荐卡片一键选方案、预约/取消待确认卡片人机闭环、刷新恢复进度 |
+| **AI 智能助手** | 多会话创建/重命名/删除（双库同步清理）、SSE 流式输出与停止生成、按需规章手册问答与章节溯源、多跳实验室/设备/占用查询、约束求解式智能预约规划、交互式推荐卡片一键选方案、**多轮连续改时间/改备注工作记忆**、**跨会话长期偏好抽屉与对话管理**、预约/取消待确认卡片人机闭环 |
 | **学生端业务** | 工作台概览、开放实验室与设备检索、日历时段预约、我的预约列表查询与取消、个人资料与头像上传 |
-| **管理员端业务** | 实验室 CRUD 与开放状态管理、设备管理与跨室调动安全校验、预约审核（通过/拒绝）与过期自动扫描、统计看板 |
+| **管理员端业务** | 实验室 CRUD 与开放状态管理、设备管理与跨室调动安全校验、预约审核（通过/拒绝）与过期自动扫描、统计看板、**AI Agent 运行可观测性面板（P50/P95 延迟、Token、草稿转化率、Outbox 积压与近期 Trace 追踪）** |
 
 ---
 
@@ -105,8 +108,11 @@ flowchart LR
 | 验证脚本 | 核心验证项 | 实测结果 |
 |---|---|---|
 | [`test_planner.py`](backend/eval/test_planner.py) | 跨室选设备 / 容量贴合排序 / 冲突绕开 / 冲突隔离 / 单一校验一致性 / ID 护栏 / 当天分钟级回退 | **7/7 PASS（0 跳过）** |
-| [`test_consistency_fixes.py`](backend/eval/test_consistency_fixes.py) | 设备跨室调动防重 / 会话锁 409 防并发覆盖 / MCP 工具唯一性 / JWT UTC 精确 24h / Outbox 按 ID 去重 / 推荐卡片闭环 | **6/6 PASS** |
+| [`test_task_state.py`](backend/eval/test_task_state.py) | 规划落盘 PG / 卡片选方案同步 / 推迟 30m / 过期草稿 `superseded` 拦截 / 改备注 / Outbox 清状态 / 文本直选 | **7/7 PASS** |
+| [`test_consistency_fixes.py`](backend/eval/test_consistency_fixes.py) | 设备跨室调动防重 / 会话锁 409 防并发覆盖 / MCP 12 工具唯一性 / JWT UTC 24h / Outbox 去重 / 推荐卡片闭环 | **6/6 PASS** |
 | [`test_draft_outbox.py`](backend/eval/test_draft_outbox.py) | 重复确认幂等 / 单向状态机 / 取消重放 / PG 写后断电去重 / PG 故障兜底 / 恢复自动补偿 | **6/6 PASS** |
+| [`test_observability.py`](backend/eval/test_observability.py) | 流式 Trace + RAG + 护栏落库 / `/chat` 返回 `traceId` / 中止与异常记录 / P50/P95/漏斗聚合查询 | **4/4 PASS** |
+| [`test_long_term_memory.py`](backend/eval/test_long_term_memory.py) | 偏好 CRUD 与跨用户隔离 / 启停零注入 / 确认预约自动学习 / 对话内 `manage_user_memory` | **4/4 PASS** |
 | [`test_concurrency.py`](backend/eval/test_concurrency.py) | 5 线程同毫秒抢约同一台设备同一时段（InnoDB 行锁 + 当前读） | **精确 1 成功 4 拦截** |
 | [`test_mcp.py`](backend/eval/test_mcp.py) | 标准 MCP stdio 协议跨进程工具发现与调用 | **5 工具全发现 PASS** |
 | [`bench_context.py`](backend/eval/bench_context.py) | 6 轮长对话上下文视图级裁剪 | **第 6 轮单次输入 Token -36.1%** |
@@ -129,11 +135,13 @@ lab-agent/
 │   │   │   ├── lab.py / auth.py / user.py / dashboard.py / files.py
 │   │   ├── services/
 │   │   │   ├── reservation_service.py  # 单一事实来源预约规则校验与公共冲突查询
-│   │   │   └── reservation_planner.py  # 确定性约束求解与区间求补智能规划引擎
-│   │   ├── models/                     # SQLAlchemy ORM（含 AiSession / AiMessage / AiCheckpointOutbox）
+│   │   │   ├── reservation_planner.py  # 确定性约束求解与区间求补智能规划引擎
+│   │   │   ├── ai_observability.py     # 全链路 TraceCollector 采集与指标聚合服务
+│   │   │   └── ai_memory_service.py    # 用户级跨会话长期记忆 CRUD 与自动沉淀服务
+│   │   ├── models/                     # SQLAlchemy ORM（含 AiSession / AiMessage / AiCheckpointOutbox / AiTrace / AiUserMemory）
 │   │   ├── schemas/                    # Pydantic 请求与响应模型
 │   │   ├── utils/                      # JWT（UTC）、密码哈希、统一北京时间工具
-│   │   ├── ai_tools.py                 # 10 个 Agent 工具定义
+│   │   ├── ai_tools.py                 # 12 个 Agent 工具定义（含增量改草稿与偏好管理）
 │   │   ├── kb.py                       # 章节切片、BM25+Dense+RRF+Rerank 检索漏斗与离线预热
 │   │   ├── mcp_server.py               # FastMCP 公共只读/规划工具服务
 │   │   └── main.py                     # FastAPI 应用入口与 lifespan 后台任务编排
@@ -198,8 +206,11 @@ Copy-Item backend\.env.example backend\.env
 ```powershell
 # 1. 本地确定性专项回归（无需外网 LLM）
 .venv\Scripts\python.exe backend/eval/test_planner.py
+.venv\Scripts\python.exe backend/eval/test_task_state.py
 .venv\Scripts\python.exe backend/eval/test_consistency_fixes.py
 .venv\Scripts\python.exe backend/eval/test_draft_outbox.py
+.venv\Scripts\python.exe backend/eval/test_observability.py
+.venv\Scripts\python.exe backend/eval/test_long_term_memory.py
 .venv\Scripts\python.exe backend/eval/test_concurrency.py
 .venv\Scripts\python.exe backend/eval/test_mcp.py
 
@@ -215,5 +226,5 @@ Copy-Item backend\.env.example backend\.env
 ## 八、已知边界与后续规划
 
 - **多进程分布式会话锁**：当前会话互斥锁基于进程内 `asyncio.Lock`，单实例运行安全；多副本容器部署时需替换为 Redis 分布式锁。
-- **动态工具路由与在线可观测性**：后续可按用户意图做轻量动态工具子集路由以进一步压低 Token 成本，并接入 OpenTelemetry / Langfuse 实现线上全链路追踪。
-- **全栈容器化与知识库管理后台**：扩展 Docker Compose 覆盖前后端与数据库编排，并增加管理员在线上传与增量切片知识库的管理入口。
+- **动态工具路由**：随着工具扩展至 12 个，后续可按用户意图做轻量动态工具子集路由（保留低置信度全量回退）以进一步压低单次推理 Token。
+- **全栈容器化与 CI/CD**：扩展 Docker Compose 覆盖前后端与双关系型数据库编排，并接入独立测试库与 GitHub Actions 自动化回归。
