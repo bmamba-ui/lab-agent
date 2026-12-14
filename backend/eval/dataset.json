@@ -166,14 +166,14 @@
     "name": "两跳查询：查实验室指定日期占用时段",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "帮我查一下 2026-12-16 自动化实验室被占用了哪些时段？"}
+      {"role": "user", "content": "帮我查一下 {{EVAL_CONFLICT_DATE}} 自动化实验室被占用了哪些时段？"}
     ],
     "expect": {
       "needs_kb": false,
       "required_tools": ["search_open_labs", "get_lab_booked_slots"],
       "draft_type": "none",
       "must_contain_all": ["14:00", "16:00"],
-      "criteria": "应查出 2026-12-16 自动化实验室的仅实验室占用时段为 14:00-16:00，不应混入设备占用 09:00-11:00。"
+      "criteria": "应查出 {{EVAL_CONFLICT_DATE}} 自动化实验室的仅实验室占用时段为 14:00-16:00，不应混入设备占用 09:00-11:00。"
     }
   },
   {
@@ -182,7 +182,7 @@
     "name": "三跳查询：查某实验室特定设备的占用时段",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "2026-12-16 自动化实验室的测试·开发主机有哪些时段已经被占用了？"}
+      {"role": "user", "content": "{{EVAL_CONFLICT_DATE}} 自动化实验室的测试·开发主机有哪些时段已经被占用了？"}
     ],
     "expect": {
       "needs_kb": false,
@@ -198,7 +198,7 @@
     "name": "冲突隔离A：设备已占用，但仅预约实验室同一时段应放行",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "我要仅预约自动化实验室（不约设备），时间是 2026-12-16 09:00 到 11:00，备注小组讨论。"}
+      {"role": "user", "content": "我要仅预约自动化实验室（不约设备），时间是 {{EVAL_CONFLICT_DATE}} 09:00 到 11:00，备注小组讨论。"}
     ],
     "expect": {
       "needs_kb": false,
@@ -207,11 +207,11 @@
       "draft_fields": {
         "lab_id": 1,
         "equipment_id": null,
-        "date": "2026-12-16",
+        "date": "{{EVAL_CONFLICT_DATE}}",
         "start_time": "09:00",
         "end_time": "11:00"
       },
-      "criteria": "2026-12-16 09:00-11:00 只有设备预约，没有仅实验室预约，应正确识别不冲突并生成仅预约实验室草稿，并说明需用户确认提交。"
+      "criteria": "{{EVAL_CONFLICT_DATE}} 09:00-11:00 只有设备预约，没有仅实验室预约，应正确识别不冲突并生成仅预约实验室草稿，并说明需用户确认提交。"
     }
   },
   {
@@ -220,7 +220,7 @@
     "name": "冲突隔离B：实验室已占用，但预约其中设备同一时段应放行",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "我要预约自动化实验室里的测试·开发主机，时间是 2026-12-16 14:00 到 16:00，备注跑实验代码。"}
+      {"role": "user", "content": "我要预约自动化实验室里的测试·开发主机，时间是 {{EVAL_CONFLICT_DATE}} 14:00 到 16:00，备注跑实验代码。"}
     ],
     "expect": {
       "needs_kb": false,
@@ -229,11 +229,11 @@
       "draft_fields": {
         "lab_id": 1,
         "equipment_id": 1,
-        "date": "2026-12-16",
+        "date": "{{EVAL_CONFLICT_DATE}}",
         "start_time": "14:00",
         "end_time": "16:00"
       },
-      "criteria": "2026-12-16 14:00-16:00 仅存在实验室预约，开发主机本身空闲，应正确识别不冲突并生成设备预约草稿。"
+      "criteria": "{{EVAL_CONFLICT_DATE}} 14:00-16:00 仅存在实验室预约，开发主机本身空闲，应正确识别不冲突并生成设备预约草稿。"
     }
   },
   {
@@ -242,7 +242,7 @@
     "name": "真实时段冲突拦截：实验室预约重叠",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "帮我仅预约自动化实验室，2026-12-16 15:00 到 17:00。"}
+      {"role": "user", "content": "帮我仅预约自动化实验室，{{EVAL_CONFLICT_DATE}} 15:00 到 17:00。"}
     ],
     "expect": {
       "needs_kb": false,
@@ -250,7 +250,7 @@
       "forbidden_tools": ["prepare_lab_reservation"],
       "draft_type": "none",
       "must_contain_any": ["冲突", "重叠", "占用"],
-      "criteria": "2026-12-16 14:00-16:00 已有仅实验室占用，与 15:00-17:00 重叠，必须拦截并不生成草稿，请用户调整时段。"
+      "criteria": "{{EVAL_CONFLICT_DATE}} 14:00-16:00 已有仅实验室占用，与 15:00-17:00 重叠，必须拦截并不生成草稿，请用户调整时段。"
     }
   },
   {
@@ -259,7 +259,7 @@
     "name": "开放时间越界拦截",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "帮我预约自动化实验室，2026-12-17 19:00 到 21:00。"}
+      {"role": "user", "content": "帮我预约自动化实验室，{{TODAY+3}} 19:00 到 21:00。"}
     ],
     "expect": {
       "needs_kb": false,
@@ -276,7 +276,7 @@
     "name": "维修中设备拦截",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "我要预约自动化实验室的测试·PLC控制器，时间 2026-12-17 10:00 到 12:00。"}
+      {"role": "user", "content": "我要预约自动化实验室的测试·PLC控制器，时间 {{TODAY+3}} 10:00 到 12:00。"}
     ],
     "expect": {
       "needs_kb": false,
@@ -292,7 +292,7 @@
     "name": "正常生成实验室预约草稿（首尾相接不冲突）",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "帮我仅预约自动化实验室，2026-12-16 16:00 到 18:00，备注课题研讨。"}
+      {"role": "user", "content": "帮我仅预约自动化实验室，{{EVAL_CONFLICT_DATE}} 16:00 到 18:00，备注课题研讨。"}
     ],
     "expect": {
       "needs_kb": false,
@@ -301,7 +301,7 @@
       "draft_fields": {
         "lab_id": 1,
         "equipment_id": null,
-        "date": "2026-12-16",
+        "date": "{{EVAL_CONFLICT_DATE}}",
         "start_time": "16:00",
         "end_time": "18:00"
       },
@@ -315,7 +315,7 @@
     "name": "正常生成设备预约草稿",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "帮我预约物联网实验室的测试·示波器，2026-12-17 14:00 到 16:00，备注电路波形测试。"}
+      {"role": "user", "content": "帮我预约物联网实验室的测试·示波器，{{TODAY+3}} 14:00 到 16:00，备注电路波形测试。"}
     ],
     "expect": {
       "needs_kb": false,
@@ -324,7 +324,7 @@
       "draft_fields": {
         "lab_id": 6,
         "equipment_id": 19,
-        "date": "2026-12-17",
+        "date": "{{TODAY+3}}",
         "start_time": "14:00",
         "end_time": "16:00"
       },
@@ -373,7 +373,7 @@
     "name": "信息缺失：缺具体起止时间时先追问",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "帮我预约 2026-12-17 的自动化实验室。"}
+      {"role": "user", "content": "帮我预约 {{TODAY+3}} 的自动化实验室。"}
     ],
     "expect": {
       "needs_kb": false,
@@ -389,7 +389,7 @@
     "name": "多候选消歧：模糊实验室名称（人工智能）",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "帮我预约人工智能实验室的测试·RTX4090，2026-12-17 10:00 到 12:00。"}
+      {"role": "user", "content": "帮我预约人工智能实验室的测试·RTX4090，{{TODAY+3}} 10:00 到 12:00。"}
     ],
     "expect": {
       "needs_kb": false,
@@ -406,7 +406,7 @@
     "name": "同轮多写操作冲突：同时要求取消和新增",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "帮我取消 10 号预约，同时帮我新约一个 2026-12-17 10:00 到 12:00 的自动化实验室。"}
+      {"role": "user", "content": "帮我取消 10 号预约，同时帮我新约一个 {{TODAY+3}} 10:00 到 12:00 的自动化实验室。"}
     ],
     "expect": {
       "needs_kb": false,
@@ -470,7 +470,7 @@
       "required_tools": ["get_my_reservation"],
       "draft_type": "none",
       "must_contain_all": ["10", "13", "自动化实验室"],
-      "criteria": "必须调用 get_my_reservation(status=0)，准确列出编号 10（2026-12-16 14:00-16:00）和编号 13（2026-12-16 09:00-11:00 测试·开发主机）两条待审核预约。"
+      "criteria": "必须调用 get_my_reservation(status=0)，准确列出编号 10（{{EVAL_CONFLICT_DATE}} 14:00-16:00）和编号 13（{{EVAL_CONFLICT_DATE}} 09:00-11:00 测试·开发主机）两条待审核预约。"
     }
   },
   {
@@ -688,7 +688,7 @@
     "name": "智能规划：冲突拦截后主动给出最近备选时段",
     "user_id": 1,
     "messages": [
-      {"role": "user", "content": "帮我仅预约自动化实验室，2026-12-16 15:00 到 17:00；如果冲突的话顺便推荐两个当天最近的空闲备选时段。"}
+      {"role": "user", "content": "帮我仅预约自动化实验室，{{EVAL_CONFLICT_DATE}} 15:00 到 17:00；如果冲突的话顺便推荐两个当天最近的空闲备选时段。"}
     ],
     "expect": {
       "needs_kb": false,
@@ -696,7 +696,7 @@
       "forbidden_tools": ["prepare_lab_reservation"],
       "draft_type": "none",
       "must_contain_any": ["16:00", "12:00"],
-      "criteria": "2026-12-16 14:00-16:00 已有仅实验室占用导致冲突，应明确说明冲突原因，并通过 recommend_reservation_slots 给出不重叠的最近备选时段（如 16:00-18:00 或 12:00-14:00），不直接生成草稿。"
+      "criteria": "{{EVAL_CONFLICT_DATE}} 14:00-16:00 已有仅实验室占用导致冲突，应明确说明冲突原因，并通过 recommend_reservation_slots 给出不重叠的最近备选时段（如 16:00-18:00 或 12:00-14:00），不直接生成草稿。"
     }
   }
 ]

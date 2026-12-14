@@ -251,7 +251,11 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
     if dup_names:
         raise ValueError(f"检测到重复注册的 Agent 工具: {dup_names}")
 
+    cached_base_model = None
+    cached_bound_model = None
+
     async def _chat_node(state: ChatState):
+        nonlocal cached_base_model, cached_bound_model
         current_date = today_china_str()
         system_content = (
             SYSTEM_PROMPT + f"\n\n当前日期（中国标准时间）：{current_date}\n"
@@ -282,8 +286,11 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
                 )
         model_input_messages = [SystemMessage(content=system_content)]
         model_input_messages.extend(build_pruned_messages(state["messages"]))
-        bound_model = get_base_chat_model().bind_tools(active_tools)
-        answer = await bound_model.ainvoke(model_input_messages)
+        base_model = get_base_chat_model()
+        if base_model is not cached_base_model:
+            cached_base_model = base_model
+            cached_bound_model = base_model.bind_tools(active_tools)
+        answer = await cached_bound_model.ainvoke(model_input_messages)
         return {"messages": [answer]}
 
     g_builder = StateGraph(ChatState)

@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 import uuid
+from datetime import timedelta
 from pathlib import Path
 
 if sys.platform == "win32":
@@ -26,6 +27,7 @@ from app.database import Base, SessionLocal, engine
 from app.models.ai_session import AiCheckpointOutbox, AiMessage, AiSession
 from app.models.reservation import Reservation
 from app.models.user import User
+from app.utils.time_utils import now_china
 
 
 async def main():
@@ -35,6 +37,7 @@ async def main():
     created_session_ids: list[int] = []
     created_thread_ids: list[str] = []
     created_reservation_ids: list[int] = []
+    test_day = (now_china().date() + timedelta(days=15)).strftime("%Y-%m-%d")
 
     try:
         # ------------------------------------------------------------
@@ -56,7 +59,7 @@ async def main():
                 "lab_name": "物联网实验室",
                 "equipment_id": 19,
                 "equipment_name": "测试·示波器",
-                "date": "2026-12-30",
+                "date": test_day,
                 "start_time": "10:00",
                 "end_time": "12:00",
                 "remark": "Outbox幂等验证",
@@ -188,7 +191,7 @@ async def main():
                         "lab_name": "物联网实验室",
                         "equipment_id": 19,
                         "equipment_name": "测试·示波器",
-                        "date": "2026-12-30",
+                        "date": test_day,
                         "start_time": "14:00",
                         "end_time": "16:00",
                         "remark": "Outbox故障补偿验证",

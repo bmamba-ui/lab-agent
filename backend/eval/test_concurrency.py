@@ -1,5 +1,6 @@
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from threading import Barrier
 
@@ -12,8 +13,9 @@ from app.database import SessionLocal
 from app.models.reservation import Reservation
 from app.models.user import User
 from app.schemas.reservation import ReservationCreateRequest
+from app.utils.time_utils import now_china
 
-TEST_DATE = "2026-12-28"
+TEST_DATE = (now_china().date() + timedelta(days=14)).strftime("%Y-%m-%d")
 CONCURRENCY = 5
 barrier = Barrier(CONCURRENCY)
 

@@ -213,8 +213,10 @@ def plan_reservation_slots(
 
     norm_date = target_day.strftime("%Y-%m-%d")
 
-    # 若是当天，任何推荐开始时间必须严格晚于当前北京时间（向上取整到下一个 15 分钟刻度）
-    today_min_start: int | None = None
+    # 若是当天，任何推荐开始时间必须严格晚于当前北京时间：
+    # 优先推荐 15 分钟整刻度；若用户指定了分钟级窗口或整刻度下无解，则自动回退到分钟级精确可行解
+    today_exact_start: int | None = None
+    today_aligned_start: int | None = None
     if target_day == now_dt.date():
         next_minute_dt = now_dt + timedelta(minutes=1)
         if next_minute_dt.date() > target_day:
@@ -226,7 +228,8 @@ def plan_reservation_slots(
                 "recommendations": [],
                 "message": "今天已无可预约的剩余时段，建议改查明天或之后日期。",
             }
-        today_min_start = _ceil_to_step(_to_minutes(next_minute_dt.time()), 15)
+        today_exact_start = _to_minutes(next_minute_dt.time())
+        today_aligned_start = _ceil_to_step(today_exact_start, 15)
 
     # 2. 批量查询候选资源（零 N+1）
     labs = _query_open_labs(db, lab_keyword, min_capacity)
@@ -316,30 +319,48 @@ def plan_reservation_slots(
         except BusinessException:
             continue
 
-        win_start = open_min
+        base_win_start = open_min
         win_end = close_min
         if earliest_min is not None:
-            win_start = max(win_start, earliest_min)
+            base_win_start = max(base_win_start, earliest_min)
         if latest_min is not None:
             win_end = min(win_end, latest_min)
-        if today_min_start is not None:
-            win_start = max(win_start, today_min_start)
-
-        if win_end - win_start < duration_minutes:
-            continue
 
         key = ("equipment", eq.id) if eq is not None else ("lab", lab.id)
         booked = booked_map.get(key, [])
-        free_windows = _subtract_intervals(win_start, win_end, booked)
-        if not free_windows:
-            continue
 
-        slots = _extract_candidate_slots(
-            free_windows=free_windows,
-            duration_minutes=duration_minutes,
-            preferred_start=preferred_min,
-            max_per_resource=max_per_res,
-        )
+        # 当天优先按 15 分钟对齐刻度查找；若用户期望在对齐刻度之前或对齐后无可用方案，则自动回退至分钟级精确可行时段
+        candidate_starts: list[int] = []
+        if today_exact_start is not None and today_aligned_start is not None:
+            if preferred_min is not None and preferred_min < today_aligned_start:
+                candidate_starts.append(max(base_win_start, today_exact_start))
+            else:
+                aligned_start = max(base_win_start, today_aligned_start)
+                exact_start = max(base_win_start, today_exact_start)
+                candidate_starts.append(aligned_start)
+                if exact_start < aligned_start:
+                    candidate_starts.append(exact_start)
+        else:
+            candidate_starts.append(base_win_start)
+
+        slots: list[tuple[int, int, tuple[int, int], int]] = []
+        for try_start in candidate_starts:
+            if win_end - try_start < duration_minutes:
+                continue
+            free_windows = _subtract_intervals(try_start, win_end, booked)
+            if not free_windows:
+                continue
+            slots = _extract_candidate_slots(
+                free_windows=free_windows,
+                duration_minutes=duration_minutes,
+                preferred_start=preferred_min,
+                max_per_resource=max_per_res,
+            )
+            if slots:
+                break
+
+        if not slots:
+            continue
 
         booking_count = len(booked)
         cap_waste = (lab.capacity - min_capacity) if min_capacity is not None else 0

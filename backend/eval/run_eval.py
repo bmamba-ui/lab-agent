@@ -31,7 +31,9 @@ from langgraph.errors import GraphRecursionError
 
 from app.api.ai import build_chat_result, graph
 from app.config import settings
+from app.database import SessionLocal
 from app.kb import KB_COLLECTION, get_milvus_client, warmup_kb
+from app.models.reservation import Reservation
 
 
 def percentile(values: list[float], p: float) -> float:
@@ -640,40 +642,82 @@ async def main():
         raw_text = raw_text.replace(
             f"{{{{TODAY+{offset}}}}}", (today_cn + timedelta(days=offset)).isoformat()
         )
+
+    # 冲突日期自适应：2026-12-16 未过期时直接复用库里种子预约(#10/#13)；过期后自动创建并清理动态未来固件
+    seed_conflict_date = "2026-12-16"
+    created_fixture_ids: list[int] = []
+    if seed_conflict_date >= today_cn.isoformat():
+        eval_conflict_date = seed_conflict_date
+    else:
+        eval_conflict_date = (today_cn + timedelta(days=2)).isoformat()
+        with SessionLocal() as db:
+            fix_lab = Reservation(
+                user_id=1,
+                lab_id=1,
+                equipment_id=None,
+                date=eval_conflict_date,
+                start_time="14:00",
+                end_time="16:00",
+                remark="eval_fixture_lab",
+                status=0,
+            )
+            fix_eq = Reservation(
+                user_id=1,
+                lab_id=1,
+                equipment_id=1,
+                date=eval_conflict_date,
+                start_time="09:00",
+                end_time="11:00",
+                remark="eval_fixture_eq",
+                status=0,
+            )
+            db.add_all([fix_lab, fix_eq])
+            db.commit()
+            created_fixture_ids = [fix_lab.id, fix_eq.id]
+
+    raw_text = raw_text.replace("{{EVAL_CONFLICT_DATE}}", eval_conflict_date)
     dataset = json.loads(raw_text)
     if args.limit > 0:
         dataset = dataset[: args.limit]
 
-    print(
-        f"[Eval] 启动评测 tag={args.tag}, model={settings.LLM_MODEL}, "
-        f"cases={len(dataset)}, concurrency={args.concurrency}, judge={not args.no_judge}"
-    )
-
-    # 预热 Embedding + Reranker + BM25 + Milvus，避免冷加载污染首条用例延迟统计
-    t0 = time.perf_counter()
-    warmup_kb()
-    client = get_milvus_client()
-    has_kb = client.has_collection(KB_COLLECTION)
-    warmup_ms = (time.perf_counter() - t0) * 1000
-    print(f"[Eval] 预热完成 ({warmup_ms:.1f} ms), Milvus collection '{KB_COLLECTION}' exists={has_kb}")
-    if not has_kb:
-        print("[Eval][WARN] Milvus 知识库集合不存在，RAG 检索将报错或返回空！")
-
-    semaphore = asyncio.Semaphore(args.concurrency)
-    tasks = [
-        run_single_case(case, use_judge=not args.no_judge, semaphore=semaphore)
-        for case in dataset
-    ]
-
-    results: list[dict[str, Any]] = []
-    for coro in asyncio.as_completed(tasks):
-        res = await coro
-        results.append(res)
-        status_icon = "PASS" if res["overall_pass"] else "FAIL"
+    try:
         print(
-            f"  [{status_icon}] {res['id']} ({res['metrics']['total_ms']}ms, "
-            f"tokens={res['metrics']['total_tokens']}, tools={len(res['tool_trace'])}) - {res['name']}"
+            f"[Eval] 启动评测 tag={args.tag}, model={settings.LLM_MODEL}, "
+            f"cases={len(dataset)}, concurrency={args.concurrency}, judge={not args.no_judge}"
         )
+
+        # 预热 Embedding + Reranker + BM25 + Milvus，避免冷加载污染首条用例延迟统计
+        t0 = time.perf_counter()
+        warmup_kb()
+        client = get_milvus_client()
+        has_kb = client.has_collection(KB_COLLECTION)
+        warmup_ms = (time.perf_counter() - t0) * 1000
+        print(f"[Eval] 预热完成 ({warmup_ms:.1f} ms), Milvus collection '{KB_COLLECTION}' exists={has_kb}")
+        if not has_kb:
+            print("[Eval][WARN] Milvus 知识库集合不存在，RAG 检索将报错或返回空！")
+
+        semaphore = asyncio.Semaphore(args.concurrency)
+        tasks = [
+            run_single_case(case, use_judge=not args.no_judge, semaphore=semaphore)
+            for case in dataset
+        ]
+
+        results: list[dict[str, Any]] = []
+        for coro in asyncio.as_completed(tasks):
+            res = await coro
+            results.append(res)
+            status_icon = "PASS" if res["overall_pass"] else "FAIL"
+            print(
+                f"  [{status_icon}] {res['id']} ({res['metrics']['total_ms']}ms, "
+                f"tokens={res['metrics']['total_tokens']}, tools={len(res['tool_trace'])}) - {res['name']}"
+            )
+    finally:
+        if created_fixture_ids:
+            with SessionLocal() as db:
+                db.query(Reservation).filter(
+                    Reservation.id.in_(created_fixture_ids)
+                ).delete(synchronize_session=False)
+                db.commit()
 
     # 按原始 dataset 顺序排序
     order = {c["id"]: idx for idx, c in enumerate(dataset)}

@@ -458,24 +458,12 @@ def recommend_reservation_slots(
     preferred_start_time: str | None = None,
     limit: int = 5,
 ) -> dict:
-    """智能预约规划工具：按约束条件一次性扫描开放实验室/正常设备与当天占用记录，
-    通过精确区间求补算法推荐最匹配的可预约方案（不生成草稿、不提交预约）。
-    适用场景：
-    1. 开放式需求规划（如“明天下午找一台能连续用2小时的RTX4090”“找一间能坐35人的空闲实验室”）；
-    2. 冲突或超出开放时间后的智能备选推荐（传入 preferred_start_time 可按时间偏移最小自动推荐最近可用时段）。
-    参数说明：
-    - resource_type: "lab"（仅预约实验室）或 "equipment"（预约设备）。
-    - reservation_date: 目标日期 YYYY-MM-DD。
-    - duration_minutes: 连续使用时长（分钟，如 2 小时传 120，范围 30~480）。
-    - lab_keyword: 可选，实验室名称或位置关键词。
-    - equipment_keyword: 预约设备时建议填写，如 "RTX4090"、"示波器"、"工业机械臂"。
-    - min_capacity: 可选，最小容纳人数要求。
-    - earliest_start / latest_end: 可选，期望时间窗口（HH:mm，如上午 08:00-12:00，下午 13:00-18:00，晚上 18:00-21:00）。
-    - preferred_start_time: 可选，最希望开始的时刻（HH:mm），用于按偏移最小排序。
+    """智能预约规划：按日期、时长、人数、设备/实验室关键词与时间窗一次性计算推荐可用方案（不生成草稿）。
+    适用于开放式找空/选设备，或时段冲突后的最近备选推荐（传 preferred_start_time）。
     """
     with SessionLocal() as db:
         try:
-            return plan_reservation_slots(
+            plan = plan_reservation_slots(
                 db,
                 resource_type=resource_type,
                 reservation_date=reservation_date,
@@ -490,3 +478,33 @@ def recommend_reservation_slots(
             )
         except BusinessException as err:
             return {"error": err.message}
+
+        # 精简返回给大模型的字段，减少上下文 Token 消耗（完整明细仍由 plan_reservation_slots 服务保留）
+        compact_recs = []
+        for item in plan["recommendations"]:
+            entry = {
+                "rank": item["rank"],
+                "lab_id": item["lab_id"],
+                "lab_name": item["lab_name"],
+                "location": item["location"],
+                "capacity": item["capacity"],
+                "open_time": item["open_time"],
+                "close_time": item["close_time"],
+                "date": item["date"],
+                "start_time": item["start_time"],
+                "end_time": item["end_time"],
+                "match_reason": item["match_reason"],
+            }
+            if item["equipment_id"] is not None:
+                entry["equipment_id"] = item["equipment_id"]
+                entry["equipment_name"] = item["equipment_name"]
+            compact_recs.append(entry)
+
+        return {
+            "resource_type": plan["resource_type"],
+            "date": plan["date"],
+            "duration_minutes": plan["duration_minutes"],
+            "total_candidates": plan["total_candidates"],
+            "recommendations": compact_recs,
+            "message": plan["message"],
+        }
