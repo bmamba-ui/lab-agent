@@ -508,3 +508,114 @@ def recommend_reservation_slots(
             "recommendations": compact_recs,
             "message": plan["message"],
         }
+
+
+@tool
+def update_active_reservation_draft(
+    runtime: ToolRuntime,
+    recommendation_rank: int | None = None,
+    reservation_date: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    shift_minutes: int | None = None,
+    remark: str | None = None,
+) -> dict:
+    """基于当前会话工作记忆选定推荐方案或增量修改待确认预约草稿（不提交预约）。
+    适用场景：
+    - 用户从刚才的推荐方案中选择某一项（如“选第二个”），传 recommendation_rank；
+    - 用户对当前待确认预约草稿修改日期、起止时间、顺延/提前（传 shift_minutes，如往后推半小时传 30）或补充备注（传 remark）。
+    """
+    state = runtime.state or {}
+    base: dict | None = None
+
+    if recommendation_rank is not None:
+        recs = state.get("recommendations") or []
+        picked = next(
+            (
+                item
+                for item in recs
+                if isinstance(item, dict) and item.get("rank") == recommendation_rank
+            ),
+            None,
+        )
+        if picked is None:
+            return {
+                "error": f"当前会话中未找到序号为 {recommendation_rank} 的推荐方案，请先重新规划或查询。"
+            }
+        base = {
+            "lab_id": int(picked["lab_id"]),
+            "equipment_id": picked.get("equipment_id"),
+            "date": str(picked["date"]),
+            "start_time": str(picked["start_time"]),
+            "end_time": str(picked["end_time"]),
+            "remark": "",
+        }
+    else:
+        active = state.get("active_draft")
+        if not isinstance(active, dict) or active.get("draft_type") != "reservation":
+            return {
+                "error": "当前没有正在编辑的待确认预约草稿，请先明确目标实验室/设备或先查询推荐方案。"
+            }
+        base = {
+            "lab_id": int(active["lab_id"]),
+            "equipment_id": active.get("equipment_id"),
+            "date": str(active["date"]),
+            "start_time": str(active["start_time"]),
+            "end_time": str(active["end_time"]),
+            "remark": str(active.get("remark") or ""),
+        }
+
+    target_date = reservation_date.strip() if reservation_date else base["date"]
+    target_start = start_time.strip() if start_time else base["start_time"]
+    target_end = end_time.strip() if end_time else base["end_time"]
+    target_remark = remark.strip() if remark is not None else base["remark"]
+
+    if shift_minutes is not None and start_time is None and end_time is None:
+        if shift_minutes == 0 or abs(shift_minutes) > 720:
+            return {"error": "时间平移幅度需在 -720 到 720 分钟之间且不为 0"}
+        try:
+            day_obj = datetime.strptime(target_date, "%Y-%m-%d").date()
+            s_dt = datetime.combine(
+                day_obj, datetime.strptime(target_start, "%H:%M").time()
+            ) + timedelta(minutes=shift_minutes)
+            e_dt = datetime.combine(
+                day_obj, datetime.strptime(target_end, "%H:%M").time()
+            ) + timedelta(minutes=shift_minutes)
+        except ValueError:
+            return {"error": "草稿原有日期或时间格式无效，请重新指定起止时间"}
+        if s_dt.date() != day_obj or e_dt.date() != day_obj:
+            return {"error": "调整后的时段跨天，超出单日预约范围，请指定当天有效时段"}
+        target_start = s_dt.strftime("%H:%M")
+        target_end = e_dt.strftime("%H:%M")
+
+    with SessionLocal() as db:
+        try:
+            checked = validate_reservation_rules(
+                db,
+                lab_id=base["lab_id"],
+                equipment_id=base["equipment_id"],
+                reservation_date=target_date,
+                start_time_str=target_start,
+                end_time_str=target_end,
+                remark=target_remark,
+                for_update=False,
+            )
+        except BusinessException as err:
+            return {"error": err.message}
+
+        draft = {
+            "lab_id": checked["lab"].id,
+            "lab_name": checked["lab"].name,
+            "equipment_id": checked["equipment"].id if checked["equipment"] else None,
+            "date": checked["date"],
+            "start_time": checked["start_time"],
+            "end_time": checked["end_time"],
+            "remark": checked["remark"],
+        }
+        if checked["equipment"] is not None:
+            draft["equipment_name"] = checked["equipment"].name
+
+        return {
+            "reservationDraft": draft,
+            "message": "已实时复核并更新待确认预约草稿，请用户核对卡片后点击确认提交。",
+        }

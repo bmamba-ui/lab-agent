@@ -76,7 +76,7 @@ class AiMessage(Base):
     draft_status: Mapped[str | None] = mapped_column(
         String(20),
         nullable=True,
-        comment="草稿状态：pending / confirmed / cancelled（无草稿时为 None）",
+        comment="草稿状态：pending / confirmed / cancelled / superseded（无草稿时为 None）",
     )
 
     session: Mapped[AiSession] = relationship()
@@ -119,6 +119,11 @@ class AiCheckpointOutbox(Base):
         nullable=False,
         comment="后端权威生成的业务回执文本",
     )
+    state_patch_json: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="同步回写 LangGraph ChatState 的任务状态补丁 JSON",
+    )
     synced: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
@@ -131,11 +136,19 @@ class AiCheckpointOutbox(Base):
 def ensure_ai_schema_columns(bind_engine) -> None:
     """幂等补齐增量列（兼容已有 MySQL 库与 SQLite 内存测试库）。"""
     inspector = inspect(bind_engine)
-    if not inspector.has_table("ai_messages"):
-        return
-    cols = {col["name"] for col in inspector.get_columns("ai_messages")}
-    if "recommendations_json" not in cols:
-        with bind_engine.begin() as conn:
-            conn.execute(
-                text("ALTER TABLE ai_messages ADD COLUMN recommendations_json TEXT NULL")
-            )
+    if inspector.has_table("ai_messages"):
+        cols = {col["name"] for col in inspector.get_columns("ai_messages")}
+        if "recommendations_json" not in cols:
+            with bind_engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE ai_messages ADD COLUMN recommendations_json TEXT NULL")
+                )
+    if inspector.has_table("ai_checkpoint_outbox"):
+        ob_cols = {col["name"] for col in inspector.get_columns("ai_checkpoint_outbox")}
+        if "state_patch_json" not in ob_cols:
+            with bind_engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "ALTER TABLE ai_checkpoint_outbox ADD COLUMN state_patch_json TEXT NULL"
+                    )
+                )

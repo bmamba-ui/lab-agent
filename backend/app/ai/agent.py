@@ -33,6 +33,7 @@ from app.ai_tools import (
     search_lab_equipment,
     search_lab_policies,
     search_open_labs,
+    update_active_reservation_draft,
 )
 from app.common.exception import BusinessException
 from app.config import BASE_DIR, settings
@@ -51,6 +52,7 @@ AI_TOOLS = [
     prepare_cancel_reservation,
     search_lab_policies,
     recommend_reservation_slots,
+    update_active_reservation_draft,
 ]
 
 LOCAL_ONLY_TOOLS = [
@@ -59,6 +61,7 @@ LOCAL_ONLY_TOOLS = [
     get_my_reservation,
     prepare_cancel_reservation,
     search_lab_policies,
+    update_active_reservation_draft,
 ]
 
 MAX_HISTORY_TURNS = 6
@@ -67,6 +70,10 @@ MAX_HISTORY_TURNS = 6
 class ChatState(MessagesState):
     user_id: int
     outbox_notices: list[dict[str, str] | str]
+    active_task: dict | None
+    active_draft: dict | None
+    recommendations: list[dict]
+    constraints: dict
 
 
 @lru_cache(maxsize=1)
@@ -238,6 +245,124 @@ async def arun_tool_with_verified_id(request, execute):
     return await execute(request)
 
 
+def _format_working_memory_context(state: ChatState) -> str:
+    """将显式多轮任务工作记忆格式化为极简上下文提示；空闲时返回空字符串，零额外 Token 开销。"""
+    active_draft = state.get("active_draft")
+    recs = state.get("recommendations") or []
+    active_task = state.get("active_task")
+
+    has_active_draft = isinstance(active_draft, dict) and bool(active_draft)
+    has_recs = isinstance(recs, list) and len(recs) > 0
+    if not has_active_draft and not has_recs:
+        return ""
+
+    lines = ["当前会话任务工作记忆（服务端实时维护，修改草稿或选定推荐方案时请以此为准）："]
+    if isinstance(active_task, dict) and active_task.get("stage"):
+        lines.append(f"- 任务阶段：{active_task.get('type', '')} / {active_task.get('stage')}")
+
+    if has_active_draft:
+        if active_draft.get("draft_type") == "cancellation":
+            lines.append(
+                f"- 当前待确认取消草稿：预约#{active_draft.get('reservation_id')} | "
+                f"{active_draft.get('lab_name')} | {active_draft.get('date')} "
+                f"{active_draft.get('start_time')}-{active_draft.get('end_time')}"
+            )
+        else:
+            eq_part = (
+                f"设备={active_draft.get('equipment_name')}"
+                if active_draft.get("equipment_name")
+                else "仅预约实验室"
+            )
+            lines.append(
+                f"- 当前待确认预约草稿：{active_draft.get('lab_name')}（{eq_part}）| "
+                f"{active_draft.get('date')} {active_draft.get('start_time')}-{active_draft.get('end_time')} | "
+                f"备注：{active_draft.get('remark') or '无'}"
+            )
+
+    if has_recs:
+        rec_briefs = []
+        for item in recs[:5]:
+            if not isinstance(item, dict):
+                continue
+            target = (
+                f"{item.get('lab_name')}·{item.get('equipment_name')}"
+                if item.get("equipment_name")
+                else str(item.get("lab_name", ""))
+            )
+            rec_briefs.append(
+                f"方案{item.get('rank')}({target}, {item.get('date')} {item.get('start_time')}-{item.get('end_time')})"
+            )
+        if rec_briefs:
+            lines.append("- 最近推荐方案：" + "；".join(rec_briefs))
+
+    return "\n\n" + "\n".join(lines) + "\n"
+
+
+def _sync_task_state_node(state: ChatState) -> dict:
+    """确定性后置状态同步节点（零 LLM 开销）：在每次工具执行后自动维护显式任务状态。"""
+    messages = state.get("messages") or []
+    recent_tool_msgs: list[ToolMessage] = []
+    call_args_by_id: dict[str, dict] = {}
+
+    for msg in reversed(messages):
+        if isinstance(msg, ToolMessage):
+            recent_tool_msgs.append(msg)
+        elif isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
+            for tc in msg.tool_calls:
+                tc_id = tc.get("id")
+                if tc_id:
+                    call_args_by_id[tc_id] = tc.get("args") or {}
+            break
+        else:
+            break
+
+    if not recent_tool_msgs:
+        return {}
+
+    updates: dict = {}
+    for msg in reversed(recent_tool_msgs):
+        if msg.status == "error":
+            continue
+        parsed = parse_tool_content_json(msg.content)
+        if not isinstance(parsed, dict) or "error" in parsed:
+            continue
+
+        if msg.name == "recommend_reservation_slots":
+            recs = parsed.get("recommendations")
+            if isinstance(recs, list):
+                updates["recommendations"] = recs
+                args = call_args_by_id.get(msg.tool_call_id)
+                if isinstance(args, dict):
+                    updates["constraints"] = dict(args)
+                updates["active_task"] = {
+                    "type": "reservation_planning",
+                    "stage": "recommendations_ready" if recs else "no_match",
+                    "count": len(recs),
+                }
+        elif msg.name in (
+            "prepare_lab_reservation",
+            "prepare_equipment_reservation",
+            "update_active_reservation_draft",
+        ):
+            draft = parsed.get("reservationDraft")
+            if isinstance(draft, dict):
+                updates["active_draft"] = {"draft_type": "reservation", **draft}
+                updates["active_task"] = {
+                    "type": "reservation_booking",
+                    "stage": "draft_pending",
+                }
+        elif msg.name == "prepare_cancel_reservation":
+            draft = parsed.get("cancellationDraft")
+            if isinstance(draft, dict):
+                updates["active_draft"] = {"draft_type": "cancellation", **draft}
+                updates["active_task"] = {
+                    "type": "reservation_cancellation",
+                    "stage": "draft_pending",
+                }
+
+    return updates
+
+
 def build_agent_graph(tools: list | None = None, checkpointer=None):
     """唯一统一的 LangGraph 建图工厂：同时支持无状态评测图与持久化（本地/MCP 混合）生产图。"""
     active_tools = tools if tools is not None else AI_TOOLS
@@ -258,7 +383,9 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
         nonlocal cached_base_model, cached_bound_model
         current_date = today_china_str()
         system_content = (
-            SYSTEM_PROMPT + f"\n\n当前日期（中国标准时间）：{current_date}\n"
+            SYSTEM_PROMPT
+            + f"\n\n当前日期（中国标准时间）：{current_date}\n"
+            + _format_working_memory_context(state)
         )
         notices = state.get("outbox_notices") or []
         if notices:
@@ -304,9 +431,11 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
             awrap_tool_call=arun_tool_with_verified_id,
         ),
     )
+    g_builder.add_node("sync_task_state", _sync_task_state_node)
     g_builder.add_edge(START, "chat")
     g_builder.add_conditional_edges("chat", tools_condition)
-    g_builder.add_edge("tools", "chat")
+    g_builder.add_edge("tools", "sync_task_state")
+    g_builder.add_edge("sync_task_state", "chat")
     return g_builder.compile(checkpointer=checkpointer)
 
 
@@ -440,6 +569,7 @@ def build_chat_result(result: dict) -> dict:
             "prepare_lab_reservation",
             "prepare_equipment_reservation",
             "prepare_cancel_reservation",
+            "update_active_reservation_draft",
         ):
             reservation_draft = None
             cancellation_draft = None

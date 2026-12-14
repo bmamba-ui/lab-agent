@@ -219,7 +219,7 @@ async def run_single_case(
                     "messages": case["messages"],
                     "user_id": case.get("user_id", 1),
                 },
-                config={"recursion_limit": 12},
+                config={"recursion_limit": 24},
                 version="v2",
             ):
                 etype = event["event"]

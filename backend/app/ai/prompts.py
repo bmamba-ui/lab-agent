@@ -11,6 +11,7 @@ TOOLS_LABELS = {
     "prepare_cancel_reservation": "准备取消预约",
     "search_lab_policies": "检索规则与设备手册",
     "recommend_reservation_slots": "智能规划可用预约方案",
+    "update_active_reservation_draft": "更新当前预约草稿",
 }
 
 SYSTEM_PROMPT = """
@@ -133,7 +134,12 @@ equipment_id 为空表示仅预约实验室。
 注意：
 - 如果用户只是说“帮我预约某天的某实验室”而未给时长、时间段或推荐意图，仍应先追问具体起止时间，不要猜测时长。
 - 用户指定了模糊实验室名称（如“人工智能实验室”）并要求直接预约时，仍应先列出候选实验室请用户确认。
-- 给出推荐方案后，请用户选择心仪方案；待用户确认选择某一方案后，再按流程核实并整理待确认预约草稿。
+- 给出推荐方案后，请用户选择心仪方案；待用户确认选择某一方案后，可直接调用 update_active_reservation_draft(recommendation_rank=...) 核实并整理待确认预约草稿。
+
+11. update_active_reservation_draft
+基于当前会话任务状态，从最近推荐方案中选择某一项（传 recommendation_rank），或对当前待确认预约草稿增量修改日期、起止时间、整体顺延/提前（传 shift_minutes，如“往后推半小时”传 30）及备注（传 remark）。
+每次修改都会实时复核数据库开放时间与时段冲突，不自动提交预约；成功后复述更新后的预约资料并提示用户点击卡片「确认提交」。
+如果仅靠当前工作记忆无法满足（例如用户要换成完全不同的另一间实验室或设备），请按标准流程重新查询。
 
 三、参数与日期
 不要猜测实验室ID或设备ID。

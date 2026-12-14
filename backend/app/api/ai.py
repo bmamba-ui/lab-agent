@@ -141,7 +141,7 @@ def _prepare_chat_execution(data: ChatRequest, user_id: int):
         return (
             graph,
             {"messages": history, "user_id": user_id},
-            {"recursion_limit": 16},
+            {"recursion_limit": 24},
             None,
             None,
         )
@@ -179,10 +179,18 @@ def _prepare_chat_execution(data: ChatRequest, user_id: int):
     return (
         get_persistent_graph(),
         {"messages": [{"role": "user", "content": user_text}], "user_id": user_id},
-        {"configurable": {"thread_id": thread_id}, "recursion_limit": 16},
+        {"configurable": {"thread_id": thread_id}, "recursion_limit": 24},
         session_id,
         session_title,
     )
+
+
+def _supersede_pending_drafts(db: Session, session_id: int) -> None:
+    """当同一会话产生新的待确认草稿时，将旧的未确认草稿标记为 superseded，防止误确认过期卡片。"""
+    db.query(AiMessage).filter(
+        AiMessage.session_id == session_id,
+        AiMessage.draft_status == "pending",
+    ).update({"draft_status": "superseded"}, synchronize_session=False)
 
 
 def _save_assistant_message(session_id: int, result_data: dict) -> int:
@@ -191,6 +199,8 @@ def _save_assistant_message(session_id: int, result_data: dict) -> int:
         result_data.get("reservationDraft") or result_data.get("cancellationDraft")
     )
     with SessionLocal() as db:
+        if has_draft:
+            _supersede_pending_drafts(db, session_id)
         msg = AiMessage(
             session_id=session_id,
             role="assistant",
@@ -268,7 +278,10 @@ async def sync_pending_outbox_for_session(session_id: int) -> dict:
             .order_by(AiCheckpointOutbox.id.asc())
             .all()
         )
-        items = [(row.id, row.thread_id, row.content) for row in pending_rows]
+        items = [
+            (row.id, row.thread_id, row.content, row.state_patch_json)
+            for row in pending_rows
+        ]
 
     if not items:
         return {"synced": 0, "pending": 0, "pending_contents": [], "pending_items": []}
@@ -278,16 +291,24 @@ async def sync_pending_outbox_for_session(session_id: int) -> dict:
         return {
             "synced": 0,
             "pending": len(items),
-            "pending_contents": [c for _, _, c in items],
-            "pending_items": [{"id": f"outbox_{oid}", "content": c} for oid, _, c in items],
+            "pending_contents": [c for _, _, c, _ in items],
+            "pending_items": [
+                {"id": f"outbox_{oid}", "content": c} for oid, _, c, _ in items
+            ],
         }
 
     synced_count = 0
-    for idx, (outbox_id, thread_id, content) in enumerate(items):
+    for idx, (outbox_id, thread_id, content, state_patch_json) in enumerate(items):
+        update_values: dict = {
+            "messages": [AIMessage(id=f"outbox_{outbox_id}", content=content)]
+        }
+        state_patch = _parse_json_field(state_patch_json, None)
+        if isinstance(state_patch, dict):
+            update_values.update(state_patch)
         try:
             await p_graph.aupdate_state(
                 {"configurable": {"thread_id": thread_id}},
-                {"messages": [AIMessage(id=f"outbox_{outbox_id}", content=content)]},
+                update_values,
             )
         except Exception:
             logger.exception(
@@ -299,9 +320,10 @@ async def sync_pending_outbox_for_session(session_id: int) -> dict:
             return {
                 "synced": synced_count,
                 "pending": len(remaining_rows),
-                "pending_contents": [c for _, _, c in remaining_rows],
+                "pending_contents": [c for _, _, c, _ in remaining_rows],
                 "pending_items": [
-                    {"id": f"outbox_{oid}", "content": c} for oid, _, c in remaining_rows
+                    {"id": f"outbox_{oid}", "content": c}
+                    for oid, _, c, _ in remaining_rows
                 ],
             }
 
@@ -395,6 +417,39 @@ def _build_confirmed_response_from_outbox(
     }
 
 
+def _hydrate_pending_draft_from_db(session_id: int, graph_input: dict) -> None:
+    """以 MySQL 最新 pending 草稿为准同步本轮工作记忆，确保极端故障下也不会出现过期草稿或草稿失忆。"""
+    with SessionLocal() as db:
+        pending_msg = (
+            db.query(AiMessage)
+            .filter(
+                AiMessage.session_id == session_id,
+                AiMessage.draft_status == "pending",
+            )
+            .order_by(AiMessage.id.desc())
+            .first()
+        )
+        if pending_msg is None:
+            graph_input["active_draft"] = None
+            return
+        res_draft = _parse_json_field(pending_msg.reservation_draft_json, None)
+        can_draft = _parse_json_field(pending_msg.cancellation_draft_json, None)
+        if isinstance(res_draft, dict):
+            graph_input["active_draft"] = {"draft_type": "reservation", **res_draft}
+            graph_input["active_task"] = {
+                "type": "reservation_booking",
+                "stage": "draft_pending",
+                "draft_message_id": pending_msg.id,
+            }
+        elif isinstance(can_draft, dict):
+            graph_input["active_draft"] = {"draft_type": "cancellation", **can_draft}
+            graph_input["active_task"] = {
+                "type": "reservation_cancellation",
+                "stage": "draft_pending",
+                "draft_message_id": pending_msg.id,
+            }
+
+
 @router.post("/chat")
 async def chat(data: ChatRequest, current_user: User = Depends(get_current_user)):
     if not settings.LLM_API_KEY.strip():
@@ -414,6 +469,7 @@ async def chat(data: ChatRequest, current_user: User = Depends(get_current_user)
         if session_id is not None:
             sync_res = await sync_pending_outbox_for_session(session_id)
             graph_input["outbox_notices"] = sync_res["pending_items"]
+            _hydrate_pending_draft_from_db(session_id, graph_input)
         else:
             graph_input["outbox_notices"] = []
         try:
@@ -477,6 +533,7 @@ async def chat_stream(
             if session_id is not None:
                 sync_res = await sync_pending_outbox_for_session(session_id)
                 graph_input["outbox_notices"] = sync_res["pending_items"]
+                _hydrate_pending_draft_from_db(session_id, graph_input)
             else:
                 graph_input["outbox_notices"] = []
 
@@ -736,6 +793,10 @@ async def confirm_draft(
 
         if msg.draft_status == "cancelled":
             raise BusinessException(code=400, message="该草稿已放弃，不能再次确认")
+        if msg.draft_status == "superseded":
+            raise BusinessException(
+                code=400, message="该草稿已被更新后的新方案替代，请确认最新的预约卡片"
+            )
 
         if msg.draft_status == "confirmed":
             db.commit()
@@ -863,6 +924,18 @@ async def confirm_draft(
         db.add(receipt_msg)
         db.flush()
 
+        completed_state_patch = {
+            "active_draft": None,
+            "active_task": {
+                "type": (
+                    "reservation_booking"
+                    if res_draft is not None
+                    else "reservation_cancellation"
+                ),
+                "stage": "completed",
+                "reservation_id": reservation.id,
+            },
+        }
         db.add(
             AiCheckpointOutbox(
                 session_id=session.id,
@@ -871,6 +944,7 @@ async def confirm_draft(
                 reservation_id=reservation.id,
                 receipt_message_id=receipt_msg.id,
                 content=receipt,
+                state_patch_json=json.dumps(completed_state_patch, ensure_ascii=False),
                 synced=0,
             )
         )
@@ -923,6 +997,10 @@ async def dismiss_draft(
 
         if msg.draft_status == "confirmed":
             raise BusinessException(code=400, message="已确认的草稿不能改为已放弃")
+        if msg.draft_status == "superseded":
+            raise BusinessException(
+                code=400, message="该草稿已被更新后的新方案替代，无需重复放弃"
+            )
 
         if msg.draft_status == "cancelled":
             db.commit()
@@ -937,6 +1015,10 @@ async def dismiss_draft(
             )
 
         msg.draft_status = "cancelled"
+        dismissed_state_patch = {
+            "active_draft": None,
+            "active_task": {"type": "idle", "stage": "dismissed"},
+        }
         db.add(
             AiCheckpointOutbox(
                 session_id=session.id,
@@ -945,6 +1027,7 @@ async def dismiss_draft(
                 reservation_id=None,
                 receipt_message_id=None,
                 content="用户已放弃本次待确认操作卡片，未执行提交。",
+                state_patch_json=json.dumps(dismissed_state_patch, ensure_ascii=False),
                 synced=0,
             )
         )
@@ -1036,6 +1119,7 @@ async def select_recommendation(
             ]
         )
 
+        _supersede_pending_drafts(db, session.id)
         draft_msg = AiMessage(
             session_id=session.id,
             role="assistant",
@@ -1045,8 +1129,39 @@ async def select_recommendation(
         )
         db.add(draft_msg)
         session.update_time = now_china()
+        thread_id = session.thread_id
         db.commit()
         db.refresh(draft_msg)
+
+        # 将卡片选定结果同步写入 LangGraph Checkpointer 显式任务状态，保证后续文字修改（推迟时间/改备注）无缝衔接
+        checkpoint_synced = True
+        p_graph = agent_mod._persistent_graph
+        if p_graph is not None:
+            try:
+                await p_graph.aupdate_state(
+                    {"configurable": {"thread_id": thread_id}},
+                    {
+                        "messages": [
+                            AIMessage(
+                                id=f"select_rec_{draft_msg.id}",
+                                content=draft_msg.content,
+                            )
+                        ],
+                        "active_draft": {"draft_type": "reservation", **draft_dict},
+                        "active_task": {
+                            "type": "reservation_booking",
+                            "stage": "draft_pending",
+                            "draft_message_id": draft_msg.id,
+                        },
+                    },
+                )
+            except Exception:
+                checkpoint_synced = False
+                logger.exception(
+                    "推荐卡片状态同步 Checkpointer 失败: draft_msg_id=%s, thread_id=%s",
+                    draft_msg.id,
+                    thread_id,
+                )
 
         return Response.success(
             message="已生成待确认预约卡片，请核对后提交",
@@ -1054,5 +1169,6 @@ async def select_recommendation(
                 "messageId": draft_msg.id,
                 "reservationDraft": draft_dict,
                 "message": _serialize_message(draft_msg),
+                "checkpointSynced": checkpoint_synced,
             },
         )
