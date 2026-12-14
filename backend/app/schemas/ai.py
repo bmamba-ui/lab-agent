@@ -28,3 +28,14 @@ class RenameSessionRequest(BaseModel):
 class SelectRecommendationRequest(BaseModel):
     rank: int = Field(ge=1, le=20)
     remark: str = Field(default="", max_length=500)
+
+
+class UpdateUserMemoryRequest(BaseModel):
+    enabled: bool | None = None
+    auto_learn: bool | None = None
+    preferred_lab: str | None = Field(default=None, max_length=100)
+    preferred_equipment: str | None = Field(default=None, max_length=100)
+    preferred_period: str | None = Field(default=None, max_length=32)
+    usual_duration: int | None = Field(default=None, ge=30, le=480)
+    default_remark: str | None = Field(default=None, max_length=200)
+    custom_notes: str | None = Field(default=None, max_length=300)

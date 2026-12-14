@@ -9,6 +9,7 @@ from app.models.ai_session import (
     ensure_ai_schema_columns,
 )
 from app.models.ai_trace import AiTrace
+from app.models.ai_memory import AiUserMemory
 from app.database import Base, engine
 from app.api.auth import router as auth_router
 from app.api.user import router as user_router

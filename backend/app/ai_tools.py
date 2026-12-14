@@ -619,3 +619,59 @@ def update_active_reservation_draft(
             "reservationDraft": draft,
             "message": "已实时复核并更新待确认预约草稿，请用户核对卡片后点击确认提交。",
         }
+
+
+@tool
+def manage_user_memory(
+    runtime: ToolRuntime,
+    action: Literal["get", "update", "clear"],
+    preferred_lab: str | None = None,
+    preferred_equipment: str | None = None,
+    preferred_period: str | None = None,
+    usual_duration: int | None = None,
+    default_remark: str | None = None,
+    custom_notes: str | None = None,
+) -> dict:
+    """查看、更新或清空当前登录用户的跨会话预约偏好（长期记忆）。
+    仅当用户明确要求“记住我的常用设备/时段/实验室”“查看你记住了哪些偏好”“清空我的偏好记忆”时调用。
+    """
+    user_id = runtime.state.get("user_id")
+    if type(user_id) is not int or user_id < 1:
+        return {"error": "未取得有效登录身份，请重新登录"}
+
+    from app.services.ai_memory_service import (
+        clear_user_memory,
+        get_user_memory,
+        update_user_memory,
+    )
+
+    with SessionLocal() as db:
+        try:
+            if action == "get":
+                return {"memory": get_user_memory(db, user_id)}
+            if action == "clear":
+                return {
+                    "memory": clear_user_memory(db, user_id),
+                    "message": "已清空你的全部跨会话预约偏好。",
+                }
+
+            kwargs: dict = {}
+            if preferred_lab is not None:
+                kwargs["preferred_lab"] = preferred_lab
+            if preferred_equipment is not None:
+                kwargs["preferred_equipment"] = preferred_equipment
+            if preferred_period is not None:
+                kwargs["preferred_period"] = preferred_period
+            if usual_duration is not None:
+                kwargs["usual_duration"] = usual_duration
+            if default_remark is not None:
+                kwargs["default_remark"] = default_remark
+            if custom_notes is not None:
+                kwargs["custom_notes"] = custom_notes
+            if not kwargs:
+                return {"error": "请至少提供一项需要记住的偏好内容"}
+
+            updated = update_user_memory(db, user_id, **kwargs)
+            return {"memory": updated, "message": "已更新你的跨会话预约偏好。"}
+        except BusinessException as err:
+            return {"error": err.message}

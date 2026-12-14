@@ -38,6 +38,87 @@ const pendingReservation = ref(null)
 const pendingCancellation = ref(null)
 const pendingMessageId = ref(null)
 
+// 跨会话长期记忆抽屉状态
+const memoryDrawerVisible = ref(false)
+const loadingMemory = ref(false)
+const savingMemory = ref(false)
+const memoryForm = reactive({
+  enabled: true,
+  auto_learn: true,
+  preferred_lab: '',
+  preferred_equipment: '',
+  preferred_period: '',
+  usual_duration: null,
+  default_remark: '',
+  custom_notes: ''
+})
+
+async function openMemoryDrawer() {
+  memoryDrawerVisible.value = true
+  loadingMemory.value = true
+  try {
+    const res = await request.get('/api/ai/memory')
+    const d = res.data || {}
+    memoryForm.enabled = d.enabled ?? true
+    memoryForm.auto_learn = d.autoLearn ?? true
+    memoryForm.preferred_lab = d.preferredLab || ''
+    memoryForm.preferred_equipment = d.preferredEquipment || ''
+    memoryForm.preferred_period = d.preferredPeriod || ''
+    memoryForm.usual_duration = d.usualDuration ?? null
+    memoryForm.default_remark = d.defaultRemark || ''
+    memoryForm.custom_notes = d.customNotes || ''
+  } catch (error) {
+    ElMessage.error(error.message || '加载偏好记忆失败')
+  } finally {
+    loadingMemory.value = false
+  }
+}
+
+async function saveMemoryForm() {
+  savingMemory.value = true
+  try {
+    await request.put('/api/ai/memory', {
+      enabled: memoryForm.enabled,
+      auto_learn: memoryForm.auto_learn,
+      preferred_lab: memoryForm.preferred_lab || null,
+      preferred_equipment: memoryForm.preferred_equipment || null,
+      preferred_period: memoryForm.preferred_period || null,
+      usual_duration: memoryForm.usual_duration ? Number(memoryForm.usual_duration) : null,
+      default_remark: memoryForm.default_remark || null,
+      custom_notes: memoryForm.custom_notes || null
+    })
+    ElMessage.success('偏好记忆已保存')
+    memoryDrawerVisible.value = false
+  } catch (error) {
+    ElMessage.error(error.message || '保存失败')
+  } finally {
+    savingMemory.value = false
+  }
+}
+
+async function clearMemoryForm() {
+  try {
+    await ElMessageBox.confirm('确定清空你的全部跨会话预约偏好吗？', '清空偏好记忆', {
+      confirmButtonText: '清空',
+      cancelButtonText: '取消',
+      type: 'warning'
+    })
+    savingMemory.value = true
+    await request.delete('/api/ai/memory')
+    memoryForm.preferred_lab = ''
+    memoryForm.preferred_equipment = ''
+    memoryForm.preferred_period = ''
+    memoryForm.usual_duration = null
+    memoryForm.default_remark = ''
+    memoryForm.custom_notes = ''
+    ElMessage.success('偏好记忆已清空')
+  } catch {
+    // 取消或报错
+  } finally {
+    savingMemory.value = false
+  }
+}
+
 function isBusy() {
   return (
     sending.value ||
@@ -379,9 +460,14 @@ onMounted(() => {
         <p>支持多会话记忆恢复、规章手册检索、资源查询与预约确认。</p>
       </div>
 
-      <button type="button" class="primary-button" :disabled="isBusy()" @click="startNewChat">
-        + 新对话
-      </button>
+      <div class="heading-actions">
+        <button type="button" class="secondary-button" :disabled="isBusy()" @click="openMemoryDrawer">
+          偏好记忆
+        </button>
+        <button type="button" class="primary-button" :disabled="isBusy()" @click="startNewChat">
+          + 新对话
+        </button>
+      </div>
     </div>
 
     <div class="chat-layout">
@@ -584,6 +670,87 @@ onMounted(() => {
         </form>
       </div>
     </div>
+
+    <el-drawer
+      v-model="memoryDrawerVisible"
+      title="跨会话长期偏好记忆"
+      size="420px"
+      :destroy-on-close="false"
+    >
+      <p class="memory-tip">
+        保存常用实验室、设备与时段后，你在新对话中说“老时间 / 老地方 / 上次那个设备”时助手会自动参考；每次预约前仍会实时复核可用性并由你确认。
+      </p>
+      <el-form v-loading="loadingMemory" label-position="top" class="memory-form">
+        <el-form-item label="启用长期偏好记忆">
+          <el-switch v-model="memoryForm.enabled" />
+        </el-form-item>
+        <el-form-item label="确认预约后自动沉淀偏好">
+          <el-switch v-model="memoryForm.auto_learn" />
+        </el-form-item>
+        <el-form-item label="常用实验室">
+          <el-input
+            v-model="memoryForm.preferred_lab"
+            placeholder="例如：人工智能计算实验室"
+            maxlength="100"
+            clearable
+          />
+        </el-form-item>
+        <el-form-item label="常用设备">
+          <el-input
+            v-model="memoryForm.preferred_equipment"
+            placeholder="例如：RTX4090"
+            maxlength="100"
+            clearable
+          />
+        </el-form-item>
+        <el-form-item label="常用时段">
+          <el-input
+            v-model="memoryForm.preferred_period"
+            placeholder="例如：下午(14:00-16:00)"
+            maxlength="32"
+            clearable
+          />
+        </el-form-item>
+        <el-form-item label="常用时长（分钟，30~480）">
+          <el-input-number
+            v-model="memoryForm.usual_duration"
+            :min="30"
+            :max="480"
+            :step="30"
+            controls-position="right"
+            placeholder="例如：120"
+            style="width: 100%"
+          />
+        </el-form-item>
+        <el-form-item label="常用备注">
+          <el-input
+            v-model="memoryForm.default_remark"
+            placeholder="例如：毕业设计模型训练"
+            maxlength="200"
+            clearable
+          />
+        </el-form-item>
+        <el-form-item label="其他预约习惯">
+          <el-input
+            v-model="memoryForm.custom_notes"
+            type="textarea"
+            :rows="2"
+            placeholder="例如：优先选实验楼 A 区"
+            maxlength="300"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <div class="memory-footer">
+          <el-button type="danger" plain :disabled="savingMemory" @click="clearMemoryForm">
+            清空偏好
+          </el-button>
+          <el-button type="primary" :loading="savingMemory" @click="saveMemoryForm">
+            保存设置
+          </el-button>
+        </div>
+      </template>
+    </el-drawer>
   </div>
 </template>
 
@@ -991,5 +1158,25 @@ onMounted(() => {
 .rec-select-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+.heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.memory-tip {
+  margin: 0 0 16px;
+  color: #64748b;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.memory-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
 }
 </style>

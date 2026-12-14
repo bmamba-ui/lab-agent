@@ -41,6 +41,13 @@ from app.schemas.ai import (
     CreateSessionRequest,
     RenameSessionRequest,
     SelectRecommendationRequest,
+    UpdateUserMemoryRequest,
+)
+from app.services.ai_memory_service import (
+    clear_user_memory,
+    get_user_memory,
+    learn_from_confirmed_reservation,
+    update_user_memory,
 )
 from app.services.ai_observability import (
     TraceCollector,
@@ -455,6 +462,15 @@ def _hydrate_pending_draft_from_db(session_id: int, graph_input: dict) -> None:
             }
 
 
+def _load_user_memory_for_chat(user_id: int) -> dict | None:
+    try:
+        with SessionLocal() as db:
+            return get_user_memory(db, user_id)
+    except Exception:
+        logger.exception("加载用户长期偏好失败: user_id=%s", user_id)
+        return None
+
+
 @router.post("/chat")
 async def chat(data: ChatRequest, current_user: User = Depends(get_current_user)):
     if not settings.LLM_API_KEY.strip():
@@ -483,6 +499,7 @@ async def chat(data: ChatRequest, current_user: User = Depends(get_current_user)
     )
 
     async def _run():
+        graph_input["user_memory"] = _load_user_memory_for_chat(current_user.id)
         if session_id is not None:
             sync_res = await sync_pending_outbox_for_session(session_id)
             graph_input["outbox_notices"] = sync_res["pending_items"]
@@ -572,6 +589,7 @@ async def chat_stream(
                 session_id=session_id,
             )
 
+            graph_input["user_memory"] = _load_user_memory_for_chat(user_id)
             if session_id is not None:
                 sync_res = await sync_pending_outbox_for_session(session_id)
                 graph_input["outbox_notices"] = sync_res["pending_items"]
@@ -937,6 +955,15 @@ async def confirm_draft(
             receipt = _format_reservation_receipt(
                 reservation, lab_name, eq_name, action="create"
             )
+            learn_from_confirmed_reservation(
+                db,
+                user_id=current_user.id,
+                lab_name=lab_name,
+                equipment_name=eq_name,
+                start_time=reservation.start_time,
+                end_time=reservation.end_time,
+                remark=reservation.remark,
+            )
             success_msg = "预约提交成功，请等待审核"
         else:
             target_res_id = int(can_draft["reservation_id"])
@@ -1251,3 +1278,47 @@ def ai_observability_traces(
 ):
     """管理员专用：查看近期 AI Agent 请求执行链路明细（按 trace_id 排查问题）。"""
     return Response.success(data=list_recent_traces(db, limit=limit, status=status))
+
+
+@router.get("/memory")
+def get_my_ai_memory(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """查看当前登录用户的跨会话长期偏好记忆。"""
+    return Response.success(data=get_user_memory(db, current_user.id))
+
+
+@router.put("/memory")
+def update_my_ai_memory(
+    data: UpdateUserMemoryRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """修改当前登录用户的跨会话长期偏好或启停开关。"""
+    fields = data.model_fields_set
+    kwargs: dict = {}
+    for key in (
+        "enabled",
+        "auto_learn",
+        "preferred_lab",
+        "preferred_equipment",
+        "preferred_period",
+        "usual_duration",
+        "default_remark",
+        "custom_notes",
+    ):
+        if key in fields:
+            kwargs[key] = getattr(data, key)
+    updated = update_user_memory(db, current_user.id, **kwargs)
+    return Response.success(message="个人预约偏好已保存", data=updated)
+
+
+@router.delete("/memory")
+def delete_my_ai_memory(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """一键清空当前登录用户的全部跨会话偏好记忆。"""
+    cleared = clear_user_memory(db, current_user.id)
+    return Response.success(message="个人预约偏好已清空", data=cleared)

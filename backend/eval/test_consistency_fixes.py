@@ -213,14 +213,14 @@ async def main():
         mcp_tools = await load_mcp_tools()
         combined = mcp_tools + LOCAL_ONLY_TOOLS
         names = [t.name for t in combined]
-        assert len(names) == 11 and len(set(names)) == 11, f"工具重复或数量不符: {names}"
+        assert len(names) == 12 and len(set(names)) == 12, f"工具重复或数量不符: {names}"
         dup_caught = False
         try:
             build_agent_graph(tools=[search_open_labs, search_open_labs])
         except ValueError:
             dup_caught = True
         assert dup_caught, "build_agent_graph 应拒绝重复工具注册"
-        print(f"[3] P1-1 MCP 工具唯一性: MCP({len(mcp_tools)}) + Local({len(LOCAL_ONLY_TOOLS)}) = 11 唯一, 重复断言=True")
+        print(f"[3] P1-1 MCP 工具唯一性: MCP({len(mcp_tools)}) + Local({len(LOCAL_ONLY_TOOLS)}) = 12 唯一, 重复断言=True")
 
         # ------------------------------------------------------------
         # [4] P1-2：JWT 过期时间 UTC 精确性校验

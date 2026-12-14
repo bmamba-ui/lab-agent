@@ -26,6 +26,7 @@ from app.ai_tools import (
     get_equipment_booked_slots,
     get_lab_booked_slots,
     get_my_reservation,
+    manage_user_memory,
     prepare_cancel_reservation,
     prepare_equipment_reservation,
     prepare_lab_reservation,
@@ -37,6 +38,7 @@ from app.ai_tools import (
 )
 from app.common.exception import BusinessException
 from app.config import BASE_DIR, settings
+from app.services.ai_memory_service import format_user_memory_context
 from app.utils.time_utils import today_china_str
 
 logger = logging.getLogger("uvicorn.error")
@@ -53,6 +55,7 @@ AI_TOOLS = [
     search_lab_policies,
     recommend_reservation_slots,
     update_active_reservation_draft,
+    manage_user_memory,
 ]
 
 LOCAL_ONLY_TOOLS = [
@@ -62,6 +65,7 @@ LOCAL_ONLY_TOOLS = [
     prepare_cancel_reservation,
     search_lab_policies,
     update_active_reservation_draft,
+    manage_user_memory,
 ]
 
 MAX_HISTORY_TURNS = 6
@@ -74,6 +78,7 @@ class ChatState(MessagesState):
     active_draft: dict | None
     recommendations: list[dict]
     constraints: dict
+    user_memory: dict | None
 
 
 @lru_cache(maxsize=1)
@@ -351,6 +356,10 @@ def _sync_task_state_node(state: ChatState) -> dict:
                     "type": "reservation_booking",
                     "stage": "draft_pending",
                 }
+        elif msg.name == "manage_user_memory":
+            mem = parsed.get("memory")
+            if isinstance(mem, dict):
+                updates["user_memory"] = mem
         elif msg.name == "prepare_cancel_reservation":
             draft = parsed.get("cancellationDraft")
             if isinstance(draft, dict):
@@ -385,6 +394,7 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
         system_content = (
             SYSTEM_PROMPT
             + f"\n\n当前日期（中国标准时间）：{current_date}\n"
+            + format_user_memory_context(state.get("user_memory"))
             + _format_working_memory_context(state)
         )
         notices = state.get("outbox_notices") or []
