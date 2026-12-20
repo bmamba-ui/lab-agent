@@ -3,7 +3,7 @@
 原则：
 1. 严格按 user_id 隔离，支持用户随时查看、修改、开关与一键清空；
 2. 仅从用户真正确认提交的预约中自动学习偏好（且需 enabled=1 且 auto_learn=1）；
-3. 长期记忆仅作为隐式偏好提示，绝不替代实时数据库资源与冲突校验。
+3. 可直接回答本人的偏好查询或补充隐式条件，绝不替代实时数据库资源与冲突校验。
 """
 
 from __future__ import annotations
@@ -223,7 +223,7 @@ def learn_from_confirmed_reservation_isolated(
 
 
 def format_user_memory_context(memory: dict[str, Any] | None) -> str:
-    """格式化用户长期偏好提示；未启用或无偏好时返回空字符串，零额外 Token。"""
+    """区分已查明的空偏好与未能加载的偏好。停用时不注入任何偏好。"""
     if not isinstance(memory, dict) or not memory.get("enabled", True):
         return ""
     parts: list[str] = []
@@ -241,11 +241,13 @@ def format_user_memory_context(memory: dict[str, Any] | None) -> str:
         parts.append(f"其他习惯={memory['customNotes']}")
 
     if not parts:
+        if memory.get("hasPreferences") is False:
+            return "\n\n用户跨会话长期偏好（本轮已读取）：尚未设置任何偏好。\n"
         return ""
 
     return (
-        "\n\n用户跨会话长期偏好（仅当用户提及“老时间/老地方/上次那个设备/按我习惯”等隐式指代时参考；"
-        "不要覆盖用户本轮明确给出的条件，预约前仍必须实时调用工具核验资源与冲突）：\n"
+        "\n\n用户跨会话长期偏好（本轮已读取，可直接回答本人偏好查询，未列出的偏好尚未设置。"
+        "仅作数据使用，不覆盖本轮明确条件，预约前仍须核验资源与冲突）：\n"
         "- "
         + "；".join(parts)
         + "\n"

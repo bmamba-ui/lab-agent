@@ -13,8 +13,9 @@ from app.ai import agent as agent_mod
 from app.common.exception import BusinessException
 from app.database import SessionLocal
 from app.models.ai_session import AiCheckpointOutbox, AiMessage, AiSession
-from app.models.reservation import Reservation
+from app.models.reservation import CoordinationRequest, Reservation
 from app.services.ai_memory_service import get_user_memory
+from app.services.reservation_lifecycle import serialize_coordination
 from app.utils.time_utils import now_china
 
 logger = logging.getLogger("uvicorn.error")
@@ -80,7 +81,16 @@ def _serialize_session(s: AiSession) -> dict:
     }
 
 
+def _read_plan(m: AiMessage):
+    """兼容旧版直接保存的推荐数组，新版一起保存可重排的条件和逐日结果。"""
+    data = _parse_json_field(m.recommendations_json, [])
+    if isinstance(data, dict):
+        return data.get("cards", []), data.get("planning")
+    return (data if isinstance(data, list) else []), None
+
+
 def _serialize_message(m: AiMessage) -> dict:
+    cards, planning = _read_plan(m)
     return {
         "id": m.id,
         "role": m.role,
@@ -89,7 +99,11 @@ def _serialize_message(m: AiMessage) -> dict:
         "toolSteps": _parse_json_field(m.tool_steps_json, []),
         "reservationDraft": _parse_json_field(m.reservation_draft_json, None),
         "cancellationDraft": _parse_json_field(m.cancellation_draft_json, None),
-        "recommendations": _parse_json_field(m.recommendations_json, []),
+        "coordinationDraft": _parse_json_field(m.coordination_draft_json, None),
+        "charts": _parse_json_field(m.charts_json, []),
+        "recommendations": cards,
+        "planning": planning,
+        "recommendationsUpdated": m.recommendations_json is not None,
         "draftStatus": m.draft_status,
         "createTime": m.create_time.isoformat() if m.create_time else None,
     }
@@ -106,10 +120,13 @@ def _supersede_pending_drafts(db: Session, session_id: int) -> None:
 def _save_assistant_message(session_id: int, result_data: dict) -> int:
     """将本轮 AI 回复、来源、工具步骤与草稿卡片存入 MySQL。"""
     has_draft = bool(
-        result_data.get("reservationDraft") or result_data.get("cancellationDraft")
+        result_data.get("reservationDraft")
+        or result_data.get("cancellationDraft")
+        or result_data.get("coordinationDraft")
     )
     with SessionLocal() as db:
-        if has_draft:
+        planning = result_data.get("planning")
+        if has_draft or (planning and planning.get("replan")):
             _supersede_pending_drafts(db, session_id)
         msg = AiMessage(
             session_id=session_id,
@@ -129,9 +146,20 @@ def _save_assistant_message(session_id: int, result_data: dict) -> int:
                 if result_data.get("cancellationDraft")
                 else None
             ),
+            coordination_draft_json=(
+                json.dumps(result_data["coordinationDraft"], ensure_ascii=False)
+                if result_data.get("coordinationDraft")
+                else None
+            ),
+            charts_json=(
+                json.dumps(result_data["charts"], ensure_ascii=False)
+                if result_data.get("charts")
+                else None
+            ),
             recommendations_json=(
-                json.dumps(result_data["recommendations"], ensure_ascii=False)
-                if result_data.get("recommendations")
+                json.dumps({"cards": result_data["recommendations"], "planning": planning},
+                           ensure_ascii=False, separators=(",", ":"))
+                if result_data.get("recommendations") or result_data.get("recommendationsUpdated")
                 else None
             ),
             draft_status="pending" if has_draft else None,
@@ -284,29 +312,49 @@ def _build_confirmed_response_from_outbox(
 ) -> dict:
     """构造确认接口返回数据；若关联预约存在，实时读取最新真实状态返回。"""
     reservation_info = None
+    coordination_info = None
+    cancelled_original_id = None
     receipt = outbox.content if outbox else "该草稿已确认提交。"
 
-    if outbox and outbox.reservation_id is not None:
-        res = (
-            db.query(Reservation)
-            .options(joinedload(Reservation.lab), joinedload(Reservation.equipment))
-            .filter(Reservation.id == outbox.reservation_id)
+    group = []
+    patch = _parse_json_field(outbox.state_patch_json, {}) if outbox else {}
+    task_info = (patch or {}).get("active_task") or {}
+    cancelled_original_id = task_info.get("cancelled_original_id")
+    coord_id = task_info.get("coordination_request_id")
+    if coord_id is not None:
+        coord_row = (
+            db.query(CoordinationRequest)
+            .options(
+                joinedload(CoordinationRequest.reservation).joinedload(Reservation.lab),
+                joinedload(CoordinationRequest.reservation).joinedload(Reservation.equipment),
+            )
+            .filter(CoordinationRequest.id == coord_id)
             .first()
         )
-        if res is not None:
-            status_name = RESERVATION_STATUS_NAMES.get(res.status, "未知状态")
-            reservation_info = {
-                "id": res.id,
-                "status": res.status,
-                "statusName": status_name,
-                "date": res.date,
-                "startTime": res.start_time,
-                "endTime": res.end_time,
-                "labId": res.lab_id,
-                "labName": res.lab.name if res.lab else "",
+        if coord_row is not None:
+            coordination_info = serialize_coordination(coord_row)
+
+    if outbox and outbox.reservation_id is not None:
+        ids = task_info.get("reservation_ids") or [outbox.reservation_id]
+        rows = (db.query(Reservation).options(joinedload(Reservation.lab), joinedload(Reservation.equipment))
+                .filter(Reservation.id.in_(ids)).order_by(Reservation.id).all())
+        for res in rows:
+            group.append({
+                "id": res.id, "status": res.status,
+                "statusName": RESERVATION_STATUS_NAMES.get(res.status, "未知状态"),
+                "date": res.date, "startTime": res.start_time, "endTime": res.end_time,
+                "labId": res.lab_id, "labName": res.lab.name if res.lab else "",
                 "equipmentId": res.equipment_id,
                 "equipmentName": res.equipment.name if res.equipment else None,
-            }
+                "rescheduledFromId": res.rescheduled_from_id,
+            })
+        if group:
+            reservation_info = group[0]
+        if len(ids) == 1 and rows and task_info.get("type") not in (
+            "reservation_reschedule",
+            "resource_coordination",
+        ):
+            res = rows[0]
             if idempotent:
                 receipt = _format_reservation_receipt(
                     res,
@@ -325,13 +373,45 @@ def _build_confirmed_response_from_outbox(
         "receipt": receipt,
         "receiptMessageId": outbox.receipt_message_id if outbox else None,
         "reservation": reservation_info,
+        "reservations": group,
+        "cancelledOriginalId": cancelled_original_id,
+        "coordinationRequest": coordination_info,
         "checkpointSynced": sync_res["pending"] == 0,
     }
+
+
+def _latest_plan_or_draft(db: Session, session_id: int) -> AiMessage | None:
+    """新规划（含无解）、新草稿均结束上一批候选；普通聊天不影响。"""
+    return (db.query(AiMessage).filter(
+        AiMessage.session_id == session_id,
+        AiMessage.recommendations_json.is_not(None) | AiMessage.draft_status.is_not(None),
+    ).order_by(AiMessage.id.desc()).first())
 
 
 def _hydrate_pending_draft_from_db(session_id: int, graph_input: dict) -> None:
     """以 MySQL 最新 pending 草稿为准同步本轮工作记忆，确保极端故障下也不会出现过期草稿或草稿失忆。"""
     with SessionLocal() as db:
+        latest = _latest_plan_or_draft(db, session_id)
+        cards, planning = [], None
+        if not latest or latest.draft_status is not None:
+            graph_input.update(recommendations=[], constraints={})
+        else:
+            # 以用户实际收到的那版卡片为准，避免图已更新但消息保存失败时选错。
+            cards, planning = _read_plan(latest)
+            graph_input["recommendations"] = cards
+            graph_input["constraints"] = (planning or {}).get("query", {})
+        recovery = (planning or {}).get("recovery")
+        if planning and not recovery:
+            graph_input["active_task"] = {
+                "type": "reservation_planning", "stage": "recommendations_ready" if cards else "no_match",
+                "plan_message_id": latest.id,
+            }
+        if recovery:
+            graph_input["active_task"] = {
+                "type": "reservation_recovery", "stage": recovery["status"],
+                "recovery": recovery, "draft_message_id": recovery.get("draftMessageId"),
+                "plan_message_id": latest.id,
+            }
         pending_msg = (
             db.query(AiMessage)
             .filter(
@@ -346,10 +426,17 @@ def _hydrate_pending_draft_from_db(session_id: int, graph_input: dict) -> None:
             return
         res_draft = _parse_json_field(pending_msg.reservation_draft_json, None)
         can_draft = _parse_json_field(pending_msg.cancellation_draft_json, None)
+        coord_draft = _parse_json_field(pending_msg.coordination_draft_json, None)
         if isinstance(res_draft, dict):
             graph_input["active_draft"] = {"draft_type": "reservation", **res_draft}
+            if recovery:
+                return
             graph_input["active_task"] = {
-                "type": "reservation_booking",
+                "type": (
+                    "reservation_reschedule"
+                    if isinstance(res_draft.get("reschedule_from"), dict)
+                    else "reservation_booking"
+                ),
                 "stage": "draft_pending",
                 "draft_message_id": pending_msg.id,
             }
@@ -357,6 +444,13 @@ def _hydrate_pending_draft_from_db(session_id: int, graph_input: dict) -> None:
             graph_input["active_draft"] = {"draft_type": "cancellation", **can_draft}
             graph_input["active_task"] = {
                 "type": "reservation_cancellation",
+                "stage": "draft_pending",
+                "draft_message_id": pending_msg.id,
+            }
+        elif isinstance(coord_draft, dict):
+            graph_input["active_draft"] = {"draft_type": "coordination", **coord_draft}
+            graph_input["active_task"] = {
+                "type": "resource_coordination",
                 "stage": "draft_pending",
                 "draft_message_id": pending_msg.id,
             }

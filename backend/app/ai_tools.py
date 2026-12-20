@@ -5,11 +5,45 @@ from app.database import SessionLocal
 from app.models.lab import Lab
 from app.models.equipment import Equipment
 from app.models.reservation import Reservation
+from app.models.user import User
+from app.services.admin_analytics import (
+    analyze_equipment_utilization,
+    analyze_lab_utilization,
+    analyze_peak_hours,
+    analyze_pending_review_queue,
+    detect_reservation_anomalies,
+    execute_admin_readonly_sql,
+    generate_operations_report,
+    generate_scheduling_advice,
+    simulate_maintenance_or_closure_impact,
+)
 from app.services.reservation_service import (
     build_active_resource_reservations_query,
-    validate_reservation_rules,
+    explicit_headcount,
+    reservation_constraints,
+    ReservationConflict,
+    validated_draft,
 )
-from app.services.reservation_planner import plan_reservation_slots
+from app.services.reservation_planner import build_slot_plan
+from app.services.reservation_recovery import recover_plan
+from app.services.proactive_service import (
+    create_watch_task,
+    list_user_notifications,
+    list_watch_tasks,
+    mark_notification_read,
+    update_watch_task_status,
+)
+from app.services.reservation_lifecycle import (
+    analyze_maintenance_and_disruptions,
+    analyze_reservation_detail,
+    analyze_reservation_history,
+    analyze_self_conflicts,
+    get_personal_schedule,
+    list_user_coordination_requests,
+    prepare_coordination_draft,
+    prepare_reschedule_plan_or_draft,
+    query_user_reservations,
+)
 from typing import Literal
 from sqlalchemy.orm import joinedload
 
@@ -18,6 +52,7 @@ from sqlalchemy.orm import joinedload
 from datetime import date, datetime, timedelta, timezone
 
 import asyncio
+import re
 
 CHINA_TZ = timezone(timedelta(hours=8))
 
@@ -227,148 +262,291 @@ def get_equipment_booked_slots(
         }
 
 
+def _question(state: dict) -> str:
+    return next((str(m.content) for m in reversed(state.get("messages", []))
+                 if getattr(m, "type", None) == "human"), "")
+
+
+def _prepare_draft(db, values, runtime, *, direct=False):
+    state = runtime.state if runtime else {}
+    active = state.get("active_draft") or {}
+    if direct and active.get("items"):
+        return {"error": "当前有待确认的组合预约，请先完成、重新规划或放弃整组，不能直接覆盖为单笔。"}
+    if (direct and active.get("draft_type") == "reservation"
+            and all(active.get(k) == values.get(k) for k in ("lab_id", "equipment_id", "date"))):
+        # 同一资源同一天重复填单也不能悄悄丢掉待确认草稿上的硬约束。
+        for key, limit in reservation_constraints(active).items():
+            if key == "min_capacity":
+                values[key] = max(limit, values.get(key) or 0)
+            elif values.get(key) not in (None, limit):
+                return {"error": "与待确认草稿的时间条件不同，请先重新规划或放弃原草稿。"}
+            else:
+                values[key] = limit
+    count = explicit_headcount(_question(state))
+    if count and (values.get("min_capacity") or 0) < count:
+        values["min_capacity"] = count
+    try:
+        draft = validated_draft(db, values, state.get("user_id"))
+    except ReservationConflict as err:
+        if direct:
+            return {"error": err.message, "conflict": err.data}
+        task = state.get("active_task") or {}
+        return recover_plan(db, values, err, source_id=task.get("plan_message_id") or task.get("draft_message_id"),
+                            draft_id=task.get("draft_message_id"), user_id=state.get("user_id"))
+    except BusinessException as err:
+        return {"error": err.message}
+    return {"reservationDraft": draft,
+            "message": draft.get("policy_notice") or "预约资料已核验，尚未提交，请用户核对卡片后确认。"}
+
+
 @tool
 def prepare_lab_reservation(
-    lab_id: int,
-    reservation_date: str,
-    start_time: str,
-    end_time: str,
-    remark: str = "",
+    lab_id: int, reservation_date: str, start_time: str, end_time: str, remark: str = "",
+    min_capacity: int | None = None, earliest_start: str | None = None,
+    latest_end: str | None = None, duration_minutes: int | None = None,
+    *, runtime: ToolRuntime = None,
 ) -> dict:
-    """整理仅预约实验室的待确认资料，不提交预约。
-    lab_id 必须来自 search_open_labs 的真实查询结果。
-    日期格式为 YYYY-MM-DD，时间格式为 HH:mm。
-    缺少日期或明确的起止时间时，应先询问用户。
+    """整理仅预约实验室的待确认资料，不提交。lab_id 来自本轮查询。
+    日期 YYYY-MM-DD，时间 HH:mm，缺少起止时间先询问。
+    明确人数必须传 min_capacity。仅将用户指定的硬性时间窗、固定时长传入对应可选字段。
     """
     with SessionLocal() as db:
-        try:
-            checked = validate_reservation_rules(
-                db,
-                lab_id=lab_id,
-                equipment_id=None,
-                reservation_date=reservation_date,
-                start_time_str=start_time,
-                end_time_str=end_time,
-                remark=remark,
-                for_update=False,
-            )
-        except BusinessException as err:
-            return {"error": err.message}
-
-        return {
-            "reservationDraft": {
-                "lab_id": checked["lab"].id,
-                "lab_name": checked["lab"].name,
-                "equipment_id": None,
-                "date": checked["date"],
-                "start_time": checked["start_time"],
-                "end_time": checked["end_time"],
-                "remark": checked["remark"],
-            },
-            "message": "预约资料已整理，请用户核对卡片后确认提交。",
-        }
+        return _prepare_draft(db, dict(
+            lab_id=lab_id, date=reservation_date, start_time=start_time, end_time=end_time,
+            remark=remark, min_capacity=min_capacity, earliest_start=earliest_start,
+            latest_end=latest_end, duration_minutes=duration_minutes,
+        ), runtime, direct=True)
 
 
 @tool
 def prepare_equipment_reservation(
-    equipment_id: int,
-    reservation_date: str,
-    start_time: str,
-    end_time: str,
-    remark: str = "",
+    equipment_id: int, reservation_date: str, start_time: str, end_time: str, remark: str = "",
+    min_capacity: int | None = None, earliest_start: str | None = None,
+    latest_end: str | None = None, duration_minutes: int | None = None,
+    *, runtime: ToolRuntime = None,
 ) -> dict:
-    """整理设备预约的待确认资料，不提交预约。
-    equipment_id 必须来自 search_lab_equipment 的真实查询结果。
-    日期格式为 YYYY-MM-DD，时间格式为 HH:mm。
-    缺少明确的设备、日期或起止时间时，应先询问用户。
+    """整理设备预约的待确认资料，不提交。equipment_id 来自本轮设备查询。
+    日期 YYYY-MM-DD，时间 HH:mm，缺少起止时间先询问。
+    明确人数必须传 min_capacity。仅将用户指定的硬性时间窗、固定时长传入对应可选字段。
     """
     with SessionLocal() as db:
         equipment = db.get(Equipment, equipment_id)
         if equipment is None:
             return {"error": "设备不存在"}
-        try:
-            checked = validate_reservation_rules(
-                db,
-                lab_id=equipment.lab_id,
-                equipment_id=equipment.id,
-                reservation_date=reservation_date,
-                start_time_str=start_time,
-                end_time_str=end_time,
-                remark=remark,
-                for_update=False,
-            )
-        except BusinessException as err:
-            return {"error": err.message}
-
-        return {
-            "reservationDraft": {
-                "lab_id": checked["lab"].id,
-                "lab_name": checked["lab"].name,
-                "equipment_id": checked["equipment"].id,
-                "equipment_name": checked["equipment"].name,
-                "date": checked["date"],
-                "start_time": checked["start_time"],
-                "end_time": checked["end_time"],
-                "remark": checked["remark"],
-            },
-            "message": "预约资料已整理，请用户核对卡片后确认提交。",
-        }
+        return _prepare_draft(db, dict(
+            lab_id=equipment.lab_id, equipment_id=equipment_id, date=reservation_date,
+            start_time=start_time, end_time=end_time, remark=remark, min_capacity=min_capacity,
+            earliest_start=earliest_start, latest_end=latest_end, duration_minutes=duration_minutes,
+        ), runtime, direct=True)
 
 
 @tool
 def get_my_reservation(
-    runtime: ToolRuntime, status: Literal[0, 1, 2, 3] | None = None, page: int = 1
+    runtime: ToolRuntime,
+    status: Literal[0, 1, 2, 3] | None = None,
+    page: int = 1,
+    reservation_id: int | None = None,
+    lab_keyword: str = "",
+    equipment_keyword: str = "",
+    date_from: str | None = None,
+    date_to: str | None = None,
+    sort: Literal["desc", "asc"] = "desc",
+    page_size: int = 10,
 ) -> dict:
-    """分页查询当前登录用户自己的预约，每页10条。
-    status 不传时查询全部状态。
-    0：待审核，1：已通过，2：已拒绝，3：已取消。
+    """精准查询当前登录用户本人的预约记录，支持按预约编号、实验室、设备、日期范围和状态筛选。
+    status 不传时查询全部状态：0待审核，1已通过，2已拒绝，3已取消。
+    sort="desc" 默认按最新编号倒序；查日程顺序可传 sort="asc" 按日期时间升序。
+    每条记录同时返回所属实验室与设备的当前实时状态及是否存在维修/关闭等异常。
     """
     user_id = runtime.state.get("user_id")
     if type(user_id) is not int or user_id < 1:
         return {"error": "未取得有效登录身份，请重新登录"}
-    if page < 1:
-        return {"error": "页码必须大于等于1"}
-    page_size = 10
-    status_names = {
-        0: "待审核",
-        1: "已通过",
-        2: "已拒绝",
-        3: "已取消",
-    }
     with SessionLocal() as db:
-        query = db.query(Reservation).filter(Reservation.user_id == user_id)
-        if status is not None:
-            query = query.filter(Reservation.status == status)
-        total = query.count()
-        reservations = (
-            query.options(
-                joinedload(Reservation.lab), joinedload(Reservation.equipment)
+        try:
+            return query_user_reservations(
+                db,
+                user_id,
+                reservation_id=reservation_id,
+                status=status,
+                lab_keyword=lab_keyword,
+                equipment_keyword=equipment_keyword,
+                date_from=date_from,
+                date_to=date_to,
+                sort=sort,
+                page=page,
+                page_size=page_size,
             )
-            .order_by(Reservation.id.asc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-            .all()
-        )
-        items = []
-        for reservation in reservations:
-            items.append(
-                {
-                    "id": reservation.id,
-                    "lab_name": (
-                        reservation.lab.name if reservation.lab else "未找到实验室"
-                    ),
-                    "equipment_id": reservation.equipment_id,
-                    "equipment_name": (
-                        reservation.equipment.name if reservation.equipment else None
-                    ),
-                    "date": reservation.date,
-                    "start_time": reservation.start_time,
-                    "end_time": reservation.end_time,
-                    "status": reservation.status,
-                    "status_name": status_names.get(reservation.status, "未知状态"),
-                }
+        except BusinessException as err:
+            return {"error": err.message}
+
+
+@tool
+def analyze_my_reservations(
+    runtime: ToolRuntime,
+    focus: Literal["detail", "schedule", "impacts", "conflicts", "history", "coordination"],
+    reservation_id: int | None = None,
+    keyword: str = "",
+    status: Literal[0, 1, 2, 3] | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    days: int = 7,
+    include_alternatives: bool = True,
+    limit: int = 3,
+) -> dict:
+    """预约后全生命周期只读分析工具（仅查询当前登录用户本人数据）：
+    - focus="detail": 预约详情分析与审核进度追踪（解释为何待审核/已拒绝/是否受异常影响及关联协调单），可传 reservation_id 或 keyword。
+    - focus="schedule": 个人日程管理，按时间顺序汇总未来一周(days=7)/一个月(days=30)或指定日期范围的预约，并标注冲突和异常。
+    - focus="impacts": 设备维修/实验室关闭影响分析，检查本人未结束预约是否受影响；include_alternatives=True 时附带替代方案卡片。
+    - focus="conflicts": 本人预约冲突分析，检测本人多个有效预约是否存在时间重叠。
+    - focus="history": 个人预约历史与习惯分析（默认过去90天，可通过 days 指定）。
+    - focus="coordination": 查询本人已提交的资源协调/特殊权限申请记录与处理进展。
+    """
+    user_id = runtime.state.get("user_id")
+    if type(user_id) is not int or user_id < 1:
+        return {"error": "未取得有效登录身份，请重新登录"}
+    with SessionLocal() as db:
+        try:
+            if focus == "detail":
+                return analyze_reservation_detail(
+                    db,
+                    user_id,
+                    reservation_id=reservation_id,
+                    keyword=keyword,
+                    status=status,
+                )
+            if focus == "schedule":
+                return get_personal_schedule(
+                    db,
+                    user_id,
+                    date_from=date_from,
+                    date_to=date_to,
+                    days=days,
+                )
+            if focus == "impacts":
+                return analyze_maintenance_and_disruptions(
+                    db,
+                    user_id,
+                    keyword=keyword,
+                    date_from=date_from,
+                    include_alternatives=include_alternatives,
+                    limit=limit,
+                )
+            if focus == "conflicts":
+                return analyze_self_conflicts(
+                    db,
+                    user_id,
+                    date_from=date_from,
+                    date_to=date_to,
+                )
+            if focus == "history":
+                return analyze_reservation_history(
+                    db,
+                    user_id,
+                    days=days if days != 7 else 90,
+                )
+            if focus == "coordination":
+                return list_user_coordination_requests(db, user_id, limit=max(limit, 10))
+            return {"error": "不支持的分析类型"}
+        except BusinessException as err:
+            return {"error": err.message}
+
+
+@tool
+def prepare_reschedule_reservation(
+    runtime: ToolRuntime,
+    reservation_id: int,
+    target_date: str | None = None,
+    target_dates: list[str] | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    earliest_start: str | None = None,
+    latest_end: str | None = None,
+    duration_minutes: int | None = None,
+    new_lab_id: int | None = None,
+    new_equipment_id: int | None = None,
+    lab_keyword: str = "",
+    equipment_keyword: str = "",
+    min_capacity: int | None = None,
+    preferred_location: str = "",
+    remark: str | None = None,
+    cancel_original: bool = True,
+    search_alternatives: bool = False,
+    limit: int = 5,
+) -> dict:
+    """预约改期或更换实验室/设备的安全辅助工具，绝不提前取消原预约。
+    reservation_id 必须来自本轮查询或工作记忆中已核实的本人预约编号。
+    - 若用户只给了目标日期/时间窗口或想找替代设备/实验室（如“改到周五下午”“换台可用的分析仪”），会保留原时长与条件搜索可用方案并返回结构化推荐卡片；
+    - 若用户明确了新日期与起止时间，直接校验并生成带原预约关联的安全改期草稿（由用户点击确认后在同一事务内提交新申请并取消原单，任一步失败原单完好无损）。
+    - 若用户希望保留原预约先提交新申请，传 cancel_original=False。
+    """
+    user_id = runtime.state.get("user_id")
+    if type(user_id) is not int or user_id < 1:
+        return {"error": "未取得有效登录身份，请重新登录"}
+    if reservation_id < 1:
+        return {"error": "预约编号必须大于等于1"}
+    count = explicit_headcount(_question(runtime.state or {}))
+    if count and (min_capacity is None or min_capacity < count):
+        min_capacity = count
+    with SessionLocal() as db:
+        try:
+            return prepare_reschedule_plan_or_draft(
+                db,
+                user_id,
+                reservation_id=reservation_id,
+                target_date=target_date,
+                target_dates=target_dates,
+                start_time=start_time,
+                end_time=end_time,
+                earliest_start=earliest_start,
+                latest_end=latest_end,
+                duration_minutes=duration_minutes,
+                new_lab_id=new_lab_id,
+                new_equipment_id=new_equipment_id,
+                lab_keyword=lab_keyword,
+                equipment_keyword=equipment_keyword,
+                min_capacity=min_capacity,
+                preferred_location=preferred_location,
+                remark=remark,
+                cancel_original=cancel_original,
+                search_alternatives=search_alternatives,
+                limit=limit,
             )
-        return {"list": items, "total": total, "page": page, "page_size": page_size}
+        except BusinessException as err:
+            return {"error": err.message}
+
+
+@tool
+def prepare_coordination_request(
+    runtime: ToolRuntime,
+    request_type: Literal["equipment_swap", "time_coordination", "special_permission", "other"],
+    reason: str,
+    reservation_id: int | None = None,
+    desired_change: str = "",
+    title: str = "",
+) -> dict:
+    """准备资源协调或特殊使用权限申请的待确认草稿，不直接提交，也不代替管理员审批或换机。
+    - equipment_swap: 已预约设备维修/故障需管理员协调同类设备；
+    - time_coordination: 需管理员协助调整时段；
+    - special_permission: 超出常规 GPU 额度或特殊使用权限申请；
+    - other: 其他协调诉求。
+    关联已有预约时必须传已核实的本人 reservation_id。生成草稿后需用户点击确认卡片提交。
+    """
+    user_id = runtime.state.get("user_id")
+    if type(user_id) is not int or user_id < 1:
+        return {"error": "未取得有效登录身份，请重新登录"}
+    with SessionLocal() as db:
+        try:
+            return prepare_coordination_draft(
+                db,
+                user_id,
+                request_type=request_type,
+                reason=reason,
+                reservation_id=reservation_id,
+                desired_change=desired_change,
+                title=title,
+            )
+        except BusinessException as err:
+            return {"error": err.message}
 
 
 @tool
@@ -425,7 +603,7 @@ async def search_lab_policies(query: str) -> dict:
         return {"error": "检索关键词不能为空"}
     from app.kb import search_kb_rerank
 
-    docs = await asyncio.to_thread(search_kb_rerank, query, 3, 5)
+    docs = await asyncio.to_thread(search_kb_rerank, query)
     if not docs:
         return {
             "matched": 0,
@@ -447,8 +625,8 @@ async def search_lab_policies(query: str) -> dict:
 
 @tool
 def recommend_reservation_slots(
-    resource_type: Literal["lab", "equipment"],
-    reservation_date: str,
+    resource_type: Literal["lab", "equipment", "bundle"] | None = None,
+    reservation_date: str | None = None,
     duration_minutes: int = 120,
     lab_keyword: str = "",
     equipment_keyword: str = "",
@@ -457,59 +635,32 @@ def recommend_reservation_slots(
     latest_end: str | None = None,
     preferred_start_time: str | None = None,
     limit: int = 5,
+    lock_window: bool = True,
+    reservation_dates: list[str] | None = None,
+    date_mode: Literal["any", "all"] = "any",
+    same_resource: bool = True,
+    same_time: bool = False,
+    day_starts: dict[str, str] | None = None,
+    preferred_location: str = "",
+    replan: bool = False,
 ) -> dict:
-    """智能预约规划：按日期、时长、人数、设备/实验室关键词与时间窗一次性计算推荐可用方案（不生成草稿）。
-    适用于开放式找空/选设备，或时段冲突后的最近备选推荐（传 preferred_start_time）。
+    """按约束规划预约。lab 仅房间，equipment 仅设备，bundle 同时预订整间房和同室指定设备。
+    单日 reservation_date，多日 reservation_dates（至多7天），any 任选一天，all 每天都要。
+    all 时默认固定资源，same_time 指定每天同一时段。preferred_location 是软偏好。
+    修改上次规划用 replan=true，只提交变化字段，服务端合并其他条件并实时复查占用。
     """
+    query = dict(resource_type=resource_type, duration_minutes=duration_minutes,
+                 reservation_date=reservation_date, reservation_dates=reservation_dates,
+                 lab_keyword=lab_keyword, equipment_keyword=equipment_keyword,
+                 min_capacity=min_capacity, earliest_start=earliest_start, latest_end=latest_end,
+                 preferred_start_time=preferred_start_time, preferred_location=preferred_location,
+                 date_mode=date_mode, same_resource=same_resource, same_time=same_time,
+                 day_starts=day_starts, limit=limit)
     with SessionLocal() as db:
         try:
-            plan = plan_reservation_slots(
-                db,
-                resource_type=resource_type,
-                reservation_date=reservation_date,
-                duration_minutes=duration_minutes,
-                lab_keyword=lab_keyword,
-                equipment_keyword=equipment_keyword,
-                min_capacity=min_capacity,
-                earliest_start=earliest_start,
-                latest_end=latest_end,
-                preferred_start_time=preferred_start_time,
-                limit=limit,
-            )
+            return build_slot_plan(db, query, lock_window=lock_window, replan=replan)
         except BusinessException as err:
             return {"error": err.message}
-
-        # 精简返回给大模型的字段，减少上下文 Token 消耗（完整明细仍由 plan_reservation_slots 服务保留）
-        compact_recs = []
-        for item in plan["recommendations"]:
-            entry = {
-                "rank": item["rank"],
-                "lab_id": item["lab_id"],
-                "lab_name": item["lab_name"],
-                "location": item["location"],
-                "capacity": item["capacity"],
-                "open_time": item["open_time"],
-                "close_time": item["close_time"],
-                "date": item["date"],
-                "start_time": item["start_time"],
-                "end_time": item["end_time"],
-                "match_reason": item["match_reason"],
-            }
-            if item["equipment_id"] is not None:
-                entry["equipment_id"] = item["equipment_id"]
-                entry["equipment_name"] = item["equipment_name"]
-            if item.get("min_capacity") is not None:
-                entry["min_capacity"] = item["min_capacity"]
-            compact_recs.append(entry)
-
-        return {
-            "resource_type": plan["resource_type"],
-            "date": plan["date"],
-            "duration_minutes": plan["duration_minutes"],
-            "total_candidates": plan["total_candidates"],
-            "recommendations": compact_recs,
-            "message": plan["message"],
-        }
 
 
 @tool
@@ -520,59 +671,84 @@ def update_active_reservation_draft(
     start_time: str | None = None,
     end_time: str | None = None,
     shift_minutes: int | None = None,
+    edit_date: str | None = None,
+    candidate_id: str | None = None,
+    min_capacity: int | None = None,
     remark: str | None = None,
 ) -> dict:
-    """基于当前会话工作记忆选定推荐方案或增量修改待确认预约草稿（不提交预约）。
-    适用场景：
-    - 用户从刚才的推荐方案中选择某一项（如“选第二个”），传 recommendation_rank；
-    - 用户对当前待确认预约草稿修改日期、起止时间、顺延/提前（传 shift_minutes，如往后推半小时传 30）或补充备注（传 remark）。
+    """按 candidate_id 选推荐，单批可用 recommendation_rank。修改待确认草稿可平移 shift_minutes、改备注、日期、时间或增加人数。
+    组合草稿只改某天时用 edit_date 和 shift_minutes 或 start_time，保留其余场次。
+    选方案时 reservation_date 仅用于核对日期。跨批方案必须用最新的 candidate_id，不得猜测。
     """
     state = runtime.state or {}
-    base: dict | None = None
-
-    if recommendation_rank is not None:
+    if candidate_id is not None or recommendation_rank is not None:
         recs = state.get("recommendations") or []
-        picked = next(
-            (
-                item
-                for item in recs
-                if isinstance(item, dict) and item.get("rank") == recommendation_rank
-            ),
-            None,
-        )
-        if picked is None:
-            return {
-                "error": f"当前会话中未找到序号为 {recommendation_rank} 的推荐方案，请先重新规划或查询。"
-            }
-        base = {
-            "lab_id": int(picked["lab_id"]),
-            "equipment_id": picked.get("equipment_id"),
-            "date": str(picked["date"]),
-            "start_time": str(picked["start_time"]),
-            "end_time": str(picked["end_time"]),
-            "remark": "",
-            "min_capacity": picked.get("min_capacity"),
-        }
+        batches = {r["candidate_id"].rsplit("-", 1)[0] for r in recs if r.get("candidate_id")}
+        if not candidate_id and (len(batches) > 1 or (state.get("active_task") or {}).get("multiple_batches")):
+            return {"error": "有多批方案，请按日期和资源核实对应的 candidate_id 或请用户点选卡片。"}
+        base = next((r for r in recs if
+                     (candidate_id is None or r.get("candidate_id") == candidate_id)
+                     and (recommendation_rank is None or r.get("rank") == recommendation_rank)), None)
+        days = {int(d) for d in re.findall(r"(?<!\d)([0-3]?\d)\s*[日号](?!实验室|教室|楼|设备|会议室)", _question(state))}
+        if (not base or (reservation_date and reservation_date.strip() != base["date"])
+                or (len({r["date"] for r in recs}) > 1 and len(days) == 1 and int(base["date"][-2:]) not in days)):
+            return {"error": "方案不存在、已过期或日期不匹配，请核对最新方案或重新规划。"}
+        base = {**base, "plan_query": state.get("constraints") or base.get("plan_query")}
     else:
-        active = state.get("active_draft")
-        if not isinstance(active, dict) or active.get("draft_type") != "reservation":
-            return {
-                "error": "当前没有正在编辑的待确认预约草稿，请先明确目标实验室/设备或先查询推荐方案。"
-            }
-        base = {
-            "lab_id": int(active["lab_id"]),
-            "equipment_id": active.get("equipment_id"),
-            "date": str(active["date"]),
-            "start_time": str(active["start_time"]),
-            "end_time": str(active["end_time"]),
-            "remark": str(active.get("remark") or ""),
-            "min_capacity": active.get("min_capacity"),
-        }
+        base = state.get("active_draft")
+        if not isinstance(base, dict) or base.get("draft_type") != "reservation":
+            return {"error": "当前没有正在编辑的待确认预约草稿，请先明确目标或查询推荐方案。"}
 
+    if edit_date and not base.get("items"):
+        return {"error": "edit_date 仅用于已选定的组合草稿。"}
+    if base.get("items") or base.get("sessions") or base.get("bundle"):
+        if edit_date:
+            edit_date = edit_date.strip()
+            dates = {i["date"] for i in base["items"]}
+            if edit_date not in dates or (shift_minutes is None and not start_time):
+                return {"error": "请核实要调整的日期，提供新的开始时间或平移分钟数。"}
+            if len(dates) > 1 and (base.get("plan_query") or {}).get("same_time"):
+                return {"error": "原条件要求每天同一时段，单日修改前请确认是否放宽并重新规划。"}
+        if end_time or (start_time and not edit_date) or (base.get("items") and reservation_date):
+            return {"error": "调整整组日期或起止时间，请用 replan=true 重新规划并重新选择。"}
+        if edit_date and start_time:
+            if shift_minutes is not None:
+                return {"error": "不能同时指定开始时间和平移分钟数。"}
+            original = next(i for i in base["items"] if i["date"] == edit_date)
+            try:
+                delta = datetime.strptime(start_time.strip(), "%H:%M") - datetime.strptime(original["start_time"], "%H:%M")
+            except ValueError:
+                return {"error": "开始时间格式错误，请使用 HH:mm。"}
+            shift_minutes = int(delta.total_seconds() // 60)
+            start_time = None
+        if shift_minutes is not None:
+            if not shift_minutes or abs(shift_minutes) > 720:
+                return {"error": "平移幅度需在 -720 到 720 分钟之间且不为 0。"}
+            field = "items" if base.get("items") else "sessions"
+            shifted = []
+            for slot in base.get(field, [base]):
+                row = dict(slot)
+                if not edit_date or row["date"] == edit_date:
+                    for k in ("start_time", "end_time"):
+                        dt = datetime.strptime(row[k], "%H:%M")
+                        moved = dt + timedelta(minutes=shift_minutes)
+                        if dt.date() != moved.date():
+                            return {"error": "平移后时段跨天，请重新规划。"}
+                        row[k] = moved.strftime("%H:%M")
+                shifted.append(row)
+            base = {**base, field: shifted}
+            if base.get("plan_query"):
+                base["plan_query"] = dict(base["plan_query"],
+                                          day_starts={i["date"]: i["start_time"] for i in shifted})
+            shift_minutes = None
+    if shift_minutes is not None and (start_time or end_time):
+        return {"error": "平移分钟数与指定起止时间不能同时使用"}
+    if min_capacity is not None and min_capacity < (base.get("min_capacity") or 1):
+        return {"error": "降低人数要求请重新规划。"}
     target_date = reservation_date.strip() if reservation_date else base["date"]
     target_start = start_time.strip() if start_time else base["start_time"]
     target_end = end_time.strip() if end_time else base["end_time"]
-    target_remark = remark.strip() if remark is not None else base["remark"]
+    target_remark = remark.strip() if remark is not None else base.get("remark", "")
 
     if shift_minutes is not None and start_time is None and end_time is None:
         if shift_minutes == 0 or abs(shift_minutes) > 720:
@@ -593,39 +769,10 @@ def update_active_reservation_draft(
         target_end = e_dt.strftime("%H:%M")
 
     with SessionLocal() as db:
-        try:
-            checked = validate_reservation_rules(
-                db,
-                lab_id=base["lab_id"],
-                equipment_id=base["equipment_id"],
-                reservation_date=target_date,
-                start_time_str=target_start,
-                end_time_str=target_end,
-                remark=target_remark,
-                min_capacity=base.get("min_capacity"),
-                for_update=False,
-            )
-        except BusinessException as err:
-            return {"error": err.message}
-
-        draft = {
-            "lab_id": checked["lab"].id,
-            "lab_name": checked["lab"].name,
-            "equipment_id": checked["equipment"].id if checked["equipment"] else None,
-            "date": checked["date"],
-            "start_time": checked["start_time"],
-            "end_time": checked["end_time"],
-            "remark": checked["remark"],
-        }
-        if checked["equipment"] is not None:
-            draft["equipment_name"] = checked["equipment"].name
-        if base.get("min_capacity") is not None:
-            draft["min_capacity"] = base["min_capacity"]
-
-        return {
-            "reservationDraft": draft,
-            "message": "已实时复核并更新待确认预约草稿，请用户核对卡片后点击确认提交。",
-        }
+        return _prepare_draft(db, {
+            **base, "date": target_date, "start_time": target_start, "end_time": target_end,
+            "remark": target_remark, "min_capacity": min_capacity or base.get("min_capacity"),
+        }, runtime)
 
 
 @tool
@@ -640,14 +787,14 @@ def manage_user_memory(
     custom_notes: str | None = None,
 ) -> dict:
     """查看、更新或清空当前登录用户的跨会话预约偏好（长期记忆）。
-    仅当用户明确要求“记住我的常用设备/时段/实验室”“查看你记住了哪些偏好”“清空我的偏好记忆”时调用。
+    用户明确要求保存或清空时调用 update 或 clear。询问本人偏好优先直接使用本轮已加载的信息，
+    仅在信息不可用或需要重新核实时调用 get。
     """
     user_id = runtime.state.get("user_id")
     if type(user_id) is not int or user_id < 1:
         return {"error": "未取得有效登录身份，请重新登录"}
 
     from app.services.ai_memory_service import (
-        clear_user_memory,
         get_user_memory,
         update_user_memory,
     )
@@ -656,11 +803,18 @@ def manage_user_memory(
         try:
             if action == "get":
                 return {"memory": get_user_memory(db, user_id)}
+            question = _question(runtime.state)
             if action == "clear":
-                return {
-                    "memory": clear_user_memory(db, user_id),
-                    "message": "已清空你的全部跨会话预约偏好。",
-                }
+                if not re.search(r"清空|清除|删除|忘掉|忘记|重置", question) or re.search(
+                    r"不要|不许|禁止|别|不用|如何|怎么|只(?:想)?(?:查|看|问)", question
+                ):
+                    return {"error": "没有明确的清空请求，未更改个人偏好。"}
+                return {"requiresMemoryClearConfirmation": True,
+                        "message": "偏好尚未清空。请用户点击「清空偏好」并确认。"}
+            if (not re.search(r"记住|记一下|记下|保存|设为|设置|设成|改成|改为|更新|修改|以后.{0,10}(?:都|默认)", question)
+                    or re.search(r"不要|别(?:再)?(?:记|改|存|保存|修改)|不许|禁止|无需|不用|只(?:想)?(?:查|看|问)"
+                                 r"|什么|哪些|怎么|如何|吗[？?]?$|是否|有没有|是不是|查看|查询", question)):
+                return {"error": "没有明确的保存请求，未更改个人偏好。请用户确认要记录的偏好。"}
 
             kwargs: dict = {}
             if preferred_lab is not None:
@@ -675,10 +829,250 @@ def manage_user_memory(
                 kwargs["default_remark"] = default_remark
             if custom_notes is not None:
                 kwargs["custom_notes"] = custom_notes
-            if not kwargs:
+            if not kwargs or any(isinstance(v, str) and not v.strip() for v in kwargs.values()):
                 return {"error": "请至少提供一项需要记住的偏好内容"}
 
             updated = update_user_memory(db, user_id, **kwargs)
             return {"memory": updated, "message": "已更新你的跨会话预约偏好。"}
+        except BusinessException as err:
+            return {"error": err.message}
+
+
+@tool
+def manage_proactive_tasks(
+    runtime: ToolRuntime,
+    action: Literal["create", "list", "pause", "resume", "cancel"],
+    task_id: int | None = None,
+    task_type: Literal["slot_watch", "start_reminder", "review_watch", "disruption_watch"] | None = None,
+    reservation_id: int | None = None,
+    resource_type: Literal["lab", "equipment", "bundle"] | None = None,
+    lab_keyword: str = "",
+    equipment_keyword: str = "",
+    min_capacity: int | None = None,
+    duration_minutes: int = 120,
+    reservation_date: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    days: int | None = None,
+    earliest_start: str | None = None,
+    latest_end: str | None = None,
+    preferred_location: str = "",
+    remind_before_minutes: int = 30,
+    notify_once: bool | None = None,
+    expire_days: int | None = None,
+    status: str | None = None,
+    title: str = "",
+) -> dict:
+    """管理当前登录用户的持久化后台任务（空闲/候补监控、开始前提醒、审核结果追踪、设备故障预警）。
+    - action="create"：仅在用户明确要求监控、盯着、候补、提醒或持续关注时创建持久化任务（后台只会主动通知，绝不自动下单）：
+      * slot_watch：资源空闲订阅或候补任务（可传 reservation_date 或 date_from/date_to/days、equipment_keyword/lab_keyword、min_capacity、earliest_start/latest_end、duration_minutes）。
+      * start_reminder：预约开始前提醒（传 reservation_id 和 remind_before_minutes，默认30分钟）。
+      * review_watch：审核进度追踪通知（传 reservation_id 追踪单笔，或不传追踪本人全部待审核预约）。
+      * disruption_watch：设备维修/实验室关闭异常预警。
+    - action="list"：查询本人已有后台任务列表。
+    - action="pause" / "resume" / "cancel"：按 task_id 暂停、恢复或取消本人已委托的任务。
+    """
+    user_id = runtime.state.get("user_id")
+    if type(user_id) is not int or user_id < 1:
+        return {"error": "未取得有效登录身份，请重新登录"}
+
+    with SessionLocal() as db:
+        try:
+            if action == "list":
+                return list_watch_tasks(db, user_id, status=status, task_type=task_type)
+            if action in ("pause", "resume", "cancel"):
+                if task_id is None or task_id < 1:
+                    return {"error": "请提供有效的后台任务编号 task_id"}
+                task = update_watch_task_status(db, user_id, task_id, action=action)
+                verb = {"pause": "已暂停", "resume": "已恢复运行", "cancel": "已取消"}[action]
+                return {"task": task, "message": f"后台任务 #{task['id']} {verb}。"}
+
+            # action == "create"：防止纯只读提问时模型误建后台任务
+            question = _question(runtime.state or {})
+            if not re.search(
+                r"盯|提醒|通知|订阅|关注|候补|监控|留意|告诉我|叫我|有空.{0,6}(?:说|喊|发|提醒|通知)|空出来",
+                question,
+            ) or re.search(r"不要(?:再)?(?:提醒|监控|通知|盯)|别(?:再)?(?:提醒|监控|通知|盯)", question):
+                return {"error": "未检测到明确的后台监控或提醒委托，未创建后台任务。"}
+
+            if not task_type:
+                return {"error": "请明确要创建的后台任务类型（slot_watch / start_reminder / review_watch / disruption_watch）"}
+
+            count = explicit_headcount(question)
+            if count and (min_capacity is None or min_capacity < count):
+                min_capacity = count
+
+            task = create_watch_task(
+                db,
+                user_id,
+                task_type=task_type,
+                reservation_id=reservation_id,
+                resource_type=resource_type,
+                lab_keyword=lab_keyword,
+                equipment_keyword=equipment_keyword,
+                min_capacity=min_capacity,
+                duration_minutes=duration_minutes,
+                reservation_date=reservation_date,
+                date_from=date_from,
+                date_to=date_to,
+                days=days,
+                earliest_start=earliest_start,
+                latest_end=latest_end,
+                preferred_location=preferred_location,
+                remind_before_minutes=remind_before_minutes,
+                notify_once=notify_once,
+                expire_days=expire_days,
+                title=title,
+            )
+            return {
+                "task": task,
+                "message": (
+                    f"已为你创建后台任务 #{task['id']}（{task['title']}），将在后台持续监控并在满足条件时发送站内通知。"
+                    "请注意：后台任务不会自动替你提交预约，你可以随时暂停或取消该任务。"
+                ),
+            }
+        except BusinessException as err:
+            return {"error": err.message}
+
+
+@tool
+def get_my_notifications(
+    runtime: ToolRuntime,
+    action: Literal["list", "mark_read", "mark_all_read"] = "list",
+    unread_only: bool = False,
+    notification_id: int | None = None,
+    limit: int = 20,
+) -> dict:
+    """查看或已读当前登录用户的主动站内通知（资源空闲提醒、预约开始提醒、审核结果通知、设备故障预警）。"""
+    user_id = runtime.state.get("user_id")
+    if type(user_id) is not int or user_id < 1:
+        return {"error": "未取得有效登录身份，请重新登录"}
+    with SessionLocal() as db:
+        try:
+            if action == "list":
+                return list_user_notifications(
+                    db, user_id, unread_only=unread_only, limit=limit
+                )
+            if action == "mark_all_read":
+                res = mark_notification_read(db, user_id, mark_all=True)
+                return {**res, "message": f"已将 {res['updated']} 条未读通知标记为已读。"}
+            res = mark_notification_read(db, user_id, notification_id=notification_id)
+            return {"updated": res["updated"], "notification": res["notification"], "message": "通知已标记为已读。"}
+        except BusinessException as err:
+            return {"error": err.message}
+
+
+def _require_admin_in_tool(db, runtime: ToolRuntime) -> str | None:
+    """工具层强制 RBAC 校验：回查数据库确认当前用户具备管理员角色。"""
+    state = runtime.state if runtime else {}
+    user_id = state.get("user_id")
+    if type(user_id) is not int or user_id < 1:
+        return "未取得有效登录身份，请重新登录"
+    user = db.get(User, user_id)
+    if user is None or user.role != "admin":
+        return "权限不足：该管理端分析功能仅限管理员使用。"
+    return None
+
+
+@tool
+def admin_business_analytics(
+    runtime: ToolRuntime,
+    focus: Literal[
+        "review_queue",
+        "lab_utilization",
+        "equipment_utilization",
+        "peak_hours",
+        "anomalies",
+        "impact_simulation",
+        "scheduling_advice",
+        "report",
+    ],
+    days: int = 30,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    lab_keyword: str = "",
+    equipment_keyword: str = "",
+    target_date: str | None = None,
+    period_label: str | None = None,
+    limit: int = 20,
+) -> dict:
+    """管理员专用只读业务分析与决策辅助工具（不执行任何审批、取消或改库操作）：
+    - focus="review_queue": 智能审核辅助，汇总待审核预约并按风险/紧急度排序（识别资源异常、超长时段、GPU缺说明、高频取消申请人等）。
+    - focus="lab_utilization": 实验室利用率分析（支持近N天或自定义日期范围，返回全部实验室利用率、利用率最低/最高的3个实验室与图表）。
+    - focus="equipment_utilization": 设备利用率分析（使用频次、累计时长、维修与空闲设备清单）。
+    - focus="peak_hours": 热门预约时段与星期分布分析。
+    - focus="anomalies": 异常预约检测（高频预约后取消学生、异常长时间占用、重复预约模式）。
+    - focus="impact_simulation": 设备维护或实验室临时关闭 What-if 影响评估，并实时检索可替代实验室或同类设备。
+    - focus="scheduling_advice": 综合利用率、拥堵与维保情况提出资源优化调度建议。
+    - focus="report": 自动生成实验室周报/月报/指定周期运行分析报告与多张可视化图表。
+    """
+    with SessionLocal() as db:
+        err_msg = _require_admin_in_tool(db, runtime)
+        if err_msg:
+            return {"error": err_msg}
+        try:
+            if focus == "review_queue":
+                return analyze_pending_review_queue(db, limit=limit)
+            if focus == "lab_utilization":
+                return analyze_lab_utilization(
+                    db, days=days, date_from=date_from, date_to=date_to
+                )
+            if focus == "equipment_utilization":
+                return analyze_equipment_utilization(
+                    db,
+                    days=days,
+                    date_from=date_from,
+                    date_to=date_to,
+                    lab_keyword=lab_keyword,
+                )
+            if focus == "peak_hours":
+                return analyze_peak_hours(
+                    db, days=days, date_from=date_from, date_to=date_to
+                )
+            if focus == "anomalies":
+                return detect_reservation_anomalies(
+                    db, days=days, date_from=date_from, date_to=date_to
+                )
+            if focus == "impact_simulation":
+                return simulate_maintenance_or_closure_impact(
+                    db,
+                    lab_keyword=lab_keyword,
+                    equipment_keyword=equipment_keyword,
+                    target_date=target_date,
+                    days=days if days != 30 else 14,
+                    include_alternatives=True,
+                )
+            if focus == "scheduling_advice":
+                return generate_scheduling_advice(db, days=days)
+            if focus == "report":
+                return generate_operations_report(
+                    db,
+                    days=days,
+                    date_from=date_from,
+                    date_to=date_to,
+                    period_label=period_label,
+                )
+            return {"error": "不支持的管理端分析类型"}
+        except BusinessException as err:
+            return {"error": err.message}
+
+
+@tool
+def admin_readonly_sql_query(
+    runtime: ToolRuntime,
+    sql: str,
+    purpose: str = "",
+) -> dict:
+    """管理员专用受控只读 SQL 统计工具，用于回答标准分析工具未覆盖的长尾自然语言统计查询。
+    仅允许单条 SELECT / WITH 只读查询，表白名单：lab, equipments, reservations, coordination_requests, agent_watch_tasks, users。
+    禁止写操作、禁止查询 password 字段、禁止对 users 表使用 SELECT *，结果最多返回 50 行。
+    reservations.status: 0待审核, 1已通过, 2已拒绝, 3已取消；lab.status: 0关闭, 1开放；equipments.status: 0维修, 1正常。
+    """
+    with SessionLocal() as db:
+        err_msg = _require_admin_in_tool(db, runtime)
+        if err_msg:
+            return {"error": err_msg}
+        try:
+            return execute_admin_readonly_sql(db, sql, purpose=purpose)
         except BusinessException as err:
             return {"error": err.message}

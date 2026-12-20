@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime, time, timedelta
 from typing import Literal
+from uuid import uuid4
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -157,10 +158,10 @@ def _query_open_labs(
     return labs
 
 
-def plan_reservation_slots(
+def _day_slots(
     db: Session,
     *,
-    resource_type: Literal["lab", "equipment"],
+    resource_type: Literal["lab", "equipment", "bundle"],
     reservation_date: str,
     duration_minutes: int = 120,
     lab_keyword: str = "",
@@ -169,7 +170,11 @@ def plan_reservation_slots(
     earliest_start: str | None = None,
     latest_end: str | None = None,
     preferred_start_time: str | None = None,
-    limit: int = 5,
+    limit: int | None = 5,
+    shared_dates: list[str] | None = None,
+    original: dict | None = None,
+    preferred_location: str = "",
+    exclude_reservation_id: int | None = None,
 ) -> dict:
     """规划满足多重约束的最佳可用预约方案，按偏移最小/不拥挤/容量贴合度排序。"""
     # 1. 基础参数校验
@@ -190,7 +195,7 @@ def plan_reservation_slots(
     if min_capacity is not None and min_capacity < 1:
         raise BusinessException(code=400, message="最小容纳人数必须大于等于 1")
 
-    safe_limit = max(1, min(int(limit), 8))
+    safe_limit = None if limit is None else max(1, min(int(limit), 8))
 
     earliest_min = (
         _parse_hhmm(earliest_start, "最早开始时间")
@@ -211,7 +216,11 @@ def plan_reservation_slots(
         else None
     )
 
+    if original:
+        preferred_min = _parse_hhmm(original["start_time"], "原方案起点")
     norm_date = target_day.strftime("%Y-%m-%d")
+    # 同一资源每天同一时段可用，等价于从窗口中扣除这些日期的占用并集。
+    dates = shared_dates or [norm_date]
 
     # 若是当天，任何推荐开始时间必须严格晚于当前北京时间：
     # 优先推荐 15 分钟整刻度；若用户指定了分钟级窗口或整刻度下无解，则自动回退到分钟级精确可行解
@@ -250,18 +259,20 @@ def plan_reservation_slots(
     resources: list[tuple[Lab, Equipment | None]] = []
     booked_map: dict[tuple[str, int], list[tuple[int, int]]] = {}
 
-    if resource_type == "lab":
+    if resource_type in ("lab", "bundle"):
         resources = [(lab, None) for lab in labs]
-        res_rows = (
+        res_query = (
             db.query(Reservation)
             .filter(
                 Reservation.lab_id.in_(lab_ids),
                 Reservation.equipment_id.is_(None),
-                Reservation.date == norm_date,
+                Reservation.date.in_(dates),
                 Reservation.status.in_([0, 1]),
             )
-            .all()
         )
+        if exclude_reservation_id is not None:
+            res_query = res_query.filter(Reservation.id != exclude_reservation_id)
+        res_rows = res_query.all()
         for r in res_rows:
             try:
                 s_min = _parse_hhmm(r.start_time, "占用开始时间")
@@ -269,7 +280,7 @@ def plan_reservation_slots(
             except BusinessException:
                 continue
             booked_map.setdefault(("lab", r.lab_id), []).append((s_min, e_min))
-    else:
+    if resource_type in ("equipment", "bundle"):
         eq_query = db.query(Equipment).filter(
             Equipment.lab_id.in_(lab_ids),
             Equipment.status == 1,
@@ -290,15 +301,17 @@ def plan_reservation_slots(
             }
         resources = [(lab_map[eq.lab_id], eq) for eq in equipments]
         eq_ids = [eq.id for eq in equipments]
-        res_rows = (
+        res_query = (
             db.query(Reservation)
             .filter(
                 Reservation.equipment_id.in_(eq_ids),
-                Reservation.date == norm_date,
+                Reservation.date.in_(dates),
                 Reservation.status.in_([0, 1]),
             )
-            .all()
         )
+        if exclude_reservation_id is not None:
+            res_query = res_query.filter(Reservation.id != exclude_reservation_id)
+        res_rows = res_query.all()
         for r in res_rows:
             try:
                 s_min = _parse_hhmm(r.start_time, "占用开始时间")
@@ -328,6 +341,8 @@ def plan_reservation_slots(
 
         key = ("equipment", eq.id) if eq is not None else ("lab", lab.id)
         booked = booked_map.get(key, [])
+        if resource_type == "bundle":
+            booked = booked + booked_map.get(("lab", lab.id), [])
 
         # 当天优先按 15 分钟对齐刻度查找；若用户期望在对齐刻度之前或对齐后无可用方案，则自动回退至分钟级精确可行时段
         candidate_starts: list[int] = []
@@ -377,14 +392,21 @@ def plan_reservation_slots(
                     reasons.append(f"较期望时间提前 {shift_min} 分钟")
             if min_capacity is not None:
                 reasons.append(f"容纳 {lab.capacity} 人（满足 ≥{min_capacity} 人需求）")
-            if booking_count == 0:
-                reasons.append("当天暂无其他占用")
-            else:
-                reasons.append(f"当天已有 {booking_count} 条占用，本时段空闲")
+            location_hit = preferred_location.casefold() in (lab.location or "").casefold()
+            if preferred_location:
+                reasons.append("符合期望位置" if location_hit else "位置与偏好不同")
+            if resource_type == "bundle":
+                reasons.append("整间实验室和设备同时可用")
+            span = "这些日期" if shared_dates else "当天"
+            reasons.append(f"{span}已有 {booking_count} 条占用，本时段空闲" if booking_count else f"{span}暂无其他占用")
 
             # 多目标排序键：偏移最小 -> 容量最贴合（指定人数时）-> 当天更不拥挤 -> 开始更早 -> ID 稳定
+            changed = bool(original and (
+                original["lab_id"] != lab.id or original.get("equipment_id") != (eq.id if eq else None)
+                or original["start_time"] != _from_minutes(start_min)))
             sort_key = (
-                shift_min,
+                int(changed), shift_min,
+                int(not location_hit),
                 cap_waste if min_capacity is not None else 0,
                 booking_count,
                 start_min,
@@ -408,6 +430,7 @@ def plan_reservation_slots(
                 "free_window": f"{_from_minutes(fw[0])}-{_from_minutes(fw[1])}",
                 "exact_match": exact_match,
                 "time_shift_minutes": shift_min,
+                "score": sort_key,
                 "min_capacity": min_capacity,
                 "match_reason": "；".join(reasons),
             }
@@ -416,6 +439,8 @@ def plan_reservation_slots(
     scored_candidates.sort(key=lambda pair: pair[0])
     top_items = []
     for idx, (_, item) in enumerate(scored_candidates[:safe_limit], start=1):
+        if limit is not None:
+            item.pop("score")
         item["rank"] = idx
         top_items.append(item)
 
@@ -436,4 +461,213 @@ def plan_reservation_slots(
         "total_candidates": len(scored_candidates),
         "recommendations": top_items,
         "message": f"共找到 {len(scored_candidates)} 个可用方案，已按匹配度精选前 {len(top_items)} 个。",
+    }
+
+
+MAX_PLAN_DAYS = 7
+
+
+def _group_score(items):
+    # 恢复时先最小化变化的场次数，再比较整组时间偏差、位置、容量、拥挤度和开始时间。
+    totals = tuple(sum(i["score"][k] for i in items) for k in range(6))
+    return totals + (tuple((i["date"], i["lab_id"], i["equipment_id"] or 0,
+                            i["start_time"]) for i in items),)
+
+
+def _combine_days(daily, same_resource, limit):
+    """固定资源按主键求交集。允许换场时保留最好的 k 个前缀，不展开完整笛卡尔积。"""
+    if same_resource:
+        by_day = []
+        for options in daily:
+            best = {}
+            for item in options:
+                best.setdefault((item["lab_id"], item["equipment_id"]), item)
+            by_day.append(best)
+        keys = set.intersection(*(set(mapping) for mapping in by_day))
+        return [[mapping[key] for mapping in by_day] for key in keys]
+    groups = [[]]
+    for options in daily:
+        groups = sorted((g + [item] for g in groups for item in options[:limit]),
+                        key=_group_score)[:limit]
+    return groups
+
+
+def plan_reservation_slots(
+    db: Session, *, resource_type: Literal["lab", "equipment", "bundle"],
+    reservation_date: str | None = None, reservation_dates: list[str] | None = None,
+    date_mode: Literal["any", "all"] = "any", same_resource: bool = True,
+    same_time: bool = False, day_starts: dict[str, str] | None = None, duration_minutes: int = 120, lab_keyword: str = "",
+    equipment_keyword: str = "", min_capacity: int | None = None,
+    earliest_start: str | None = None, latest_end: str | None = None,
+    preferred_start_time: str | None = None, preferred_location: str = "", limit: int = 5,
+    reference: dict[str, dict] | None = None,
+    exclude_reservation_id: int | None = None,
+) -> dict:
+    """统一规划入口。any 表示不同日期的独立备选，all 表示一组必须全部满足的场次。"""
+    if resource_type not in ("lab", "equipment", "bundle") or date_mode not in ("any", "all"):
+        raise BusinessException(code=400, message="请明确预约资源类型和日期选择方式。")
+    if reservation_dates is not None and reservation_date:
+        raise BusinessException(code=400, message="单日和多日参数不能同时传入。")
+    raw = reservation_dates if reservation_dates is not None else [reservation_date]
+    if not raw or len(raw) > MAX_PLAN_DAYS or not all(isinstance(d, str) and d.strip() for d in raw):
+        raise BusinessException(code=400, message=f"请提供 1 至 {MAX_PLAN_DAYS} 个预约日期。")
+    try:
+        dates = sorted({datetime.strptime(d.strip(), "%Y-%m-%d").date().isoformat() for d in raw})
+    except ValueError:
+        raise BusinessException(code=400, message="日期格式错误，请使用 YYYY-MM-DD")
+    if len(dates) != len(raw):
+        raise BusinessException(code=400, message="日期重复，请每个日期只提供一次。")
+    if resource_type == "bundle" and not equipment_keyword.strip():
+        raise BusinessException(code=400, message="请明确需要同时预约的设备名称。")
+    if resource_type == "lab" and equipment_keyword.strip():
+        raise BusinessException(code=400, message="预约整间实验室和设备请使用 bundle，只约设备请使用 equipment。")
+    if len(dates) > 1 and same_time and (date_mode != "all" or not same_resource):
+        raise BusinessException(code=400, message="跨日固定同一时段需选择每天都约且使用同一资源。")
+    limit = max(1, min(int(limit), 8))
+    opts = dict(resource_type=resource_type, duration_minutes=duration_minutes,
+                lab_keyword=lab_keyword, equipment_keyword=equipment_keyword,
+                earliest_start=earliest_start, latest_end=latest_end, min_capacity=min_capacity,
+                preferred_start_time=preferred_start_time, preferred_location=preferred_location.strip(),
+                exclude_reservation_id=exclude_reservation_id)
+    starts = day_starts or {}
+    if not starts.keys() <= set(dates):
+        raise BusinessException(code=400, message="分日指定时间的日期不在原计划中。")
+    if same_time and len(set(starts.values())) > 1:
+        raise BusinessException(code=400, message="每天同一时段与分日指定的起点冲突，请确认是否允许不同时间。")
+
+    def day_options(day):
+        options = dict(opts, original=(reference or {}).get(day))
+        start = next(iter(starts.values()), None) if same_time else starts.get(day)
+        if start is None:
+            return options
+        t = _parse_hhmm(start, "指定开始时间")
+        end = t + duration_minutes
+        if ((earliest_start and t < _parse_hhmm(earliest_start, "最早开始时间"))
+                or (latest_end and end > _parse_hhmm(latest_end, "最晚结束时间"))
+                or end >= 1440):
+            raise BusinessException(code=400, message=f"{day} 指定时间超出原时间窗口，请先核实要修改的条件。")
+        return dict(options, earliest_start=_from_minutes(t), latest_end=_from_minutes(end))
+
+    if len(dates) == 1:
+        return _day_slots(db, reservation_date=dates[0], limit=limit, **day_options(dates[0]))
+
+    # 不能先截取单日 Top K，否则排名较低但所有日期都可用的资源会被漏掉。
+    days = [_day_slots(db, reservation_date=d, limit=None, **day_options(d)) for d in dates]
+    daily = [day["recommendations"] for day in days]
+    availability = [dict(date=day["date"], count=day["total_candidates"],
+                         reason="" if day["total_candidates"] else day["message"]) for day in days]
+    empty = [d["date"] for d in availability if not d["count"]]
+    reason = ""
+    if date_mode == "any":
+        groups = [[item] for options in daily for item in options]
+    elif empty:
+        groups = []
+    elif same_time:
+        shared = _day_slots(db, reservation_date=dates[0], shared_dates=dates, limit=None, **day_options(dates[0]))
+        groups = [[dict(item, date=d) for d in dates] for item in shared["recommendations"]]
+        reason = "各天单独有空，但同一资源没有共同的连续时段。可允许每天使用不同时间或扩大时间窗。"
+    else:
+        groups = _combine_days(daily, same_resource, limit)
+        reason = "各天单独有空，但没有同一资源同时满足全部日期。可允许更换资源或调整日期。"
+
+    groups.sort(key=_group_score)
+    selected = groups[:limit]
+    if date_mode == "any" and limit >= len(dates) - len(empty):
+        # 名额足够时每个有解日期至少展示一个候选，随后按同一评分补齐、排序。
+        selected = [[options[0]] for options in daily if options]
+        for group in groups:
+            if len(selected) >= limit:
+                break
+            if group not in selected:
+                selected.append(group)
+        selected.sort(key=_group_score)
+
+    cards = []
+    for rank, group in enumerate(selected, 1):
+        first = dict(group[0], rank=rank)
+        first.pop("score")
+        if len(group) > 1:
+            first["sessions"] = [{k: row[k] for k in (
+                "date", "start_time", "end_time", "lab_id", "lab_name", "equipment_id",
+                "equipment_name", "location", "capacity")} for row in group]
+            reasons = [f"{len(group)} 天全部可用", "同一资源" if same_resource else "允许更换资源"]
+            if same_time:
+                reasons.append("每天同一时段")
+            if preferred_start_time:
+                reasons.append(f"累计偏离期望时间 {_group_score(group)[1]} 分钟")
+            if preferred_location.strip():
+                reasons.append(f"{len(group)-_group_score(group)[2]} 天符合位置偏好")
+            if resource_type == "bundle":
+                reasons.append("整间实验室与设备同时预约")
+            first["match_reason"] = "；".join(reasons)
+        cards.append(first)
+    message = f"按匹配度推荐 {len(cards)} 个方案。" if cards else reason
+    if empty:
+        message += "、".join(empty) + " 无满足条件的时段。"
+        if date_mode == "all":
+            message += "未生成部分预约，请调整日期或条件。"
+    return dict(resource_type=resource_type, date=dates[0], dates=dates, date_mode=date_mode,
+                duration_minutes=duration_minutes, availability=availability,
+                total_candidates=len(groups), recommendations=cards, message=message)
+
+
+def build_slot_plan(
+    db, query, *, lock_window=True, replan=False, reference=None, exclude_reservation_id=None
+):
+    """对话、MCP 与确认失败后的重排共用同一候选格式。"""
+    plan = plan_reservation_slots(
+        db, **query, reference=reference, exclude_reservation_id=exclude_reservation_id
+    )
+    resource_type = query["resource_type"]
+    duration_minutes = plan["duration_minutes"]
+    earliest_start = query.get("earliest_start")
+    latest_end = query.get("latest_end")
+    # 精简返回给大模型的字段，减少上下文 Token 消耗（完整明细仍由 plan_reservation_slots 服务保留）
+    compact_recs = []
+    batch_id = uuid4().hex[:16]
+    for item in plan["recommendations"]:
+        entry = {
+            "rank": item["rank"],
+            "candidate_id": f"{batch_id}-{item['rank']}",
+            "duration_minutes": duration_minutes,
+            "lab_id": item["lab_id"],
+            "lab_name": item["lab_name"],
+            "location": item["location"],
+            "capacity": item["capacity"],
+            "open_time": item["open_time"],
+            "close_time": item["close_time"],
+            "date": item["date"],
+            "start_time": item["start_time"],
+            "end_time": item["end_time"],
+            "match_reason": item["match_reason"],
+        }
+        if "sessions" in item:
+            entry["sessions"] = item["sessions"]
+        if resource_type == "bundle":
+            entry["bundle"] = True
+        if item["equipment_id"] is not None:
+            entry["equipment_id"] = item["equipment_id"]
+            entry["equipment_name"] = item["equipment_name"]
+        if item.get("min_capacity") is not None:
+            entry["min_capacity"] = item["min_capacity"]
+        pinned = (earliest_start == item["start_time"] and latest_end == item["end_time"])
+        if lock_window or not pinned:
+            if earliest_start:
+                entry["earliest_start"] = earliest_start.strip()
+            if latest_end:
+                entry["latest_end"] = latest_end.strip()
+        compact_recs.append(entry)
+
+    return {
+        "planning": {
+            "revision": batch_id, "replan": replan,
+            "query": {k: v for k, v in query.items() if v is not None},
+            "availability": plan.get("availability", []), "message": plan["message"],
+        },
+        "resource_type": plan["resource_type"],
+        "date": plan["date"],
+        "duration_minutes": plan["duration_minutes"],
+        "total_candidates": plan["total_candidates"],
+        "recommendations": compact_recs,
+        "message": plan["message"],
     }

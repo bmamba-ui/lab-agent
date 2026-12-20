@@ -9,6 +9,7 @@ from app.models.lab import Lab
 from app.models.equipment import Equipment
 from app.common.exception import BusinessException
 from app.common.response import Response
+from app.services.proactive_service import dispatch_business_event_isolated
 from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 
@@ -177,6 +178,17 @@ def update_lab(
     # 6. 保存并返回结果
     db.commit()
     db.refresh(lab)
+    if lab.status != 1 or "open_time" in changes or "close_time" in changes:
+        dispatch_business_event_isolated(
+            "lab_disrupted",
+            {
+                "lab_id": lab.id,
+                "lab_name": lab.name,
+                "status": lab.status,
+                "open_time": lab.open_time,
+                "close_time": lab.close_time,
+            },
+        )
 
     return Response.success(
         message="修改实验室成功",

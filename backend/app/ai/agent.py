@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 from functools import lru_cache
 
@@ -21,15 +22,23 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
-from app.ai.prompts import SYSTEM_PROMPT, TOOLS_LABELS
+from app.ai.response_guard import safe_reply
+from app.ai.prompts import ADMIN_PROMPT_APPENDIX, SYSTEM_PROMPT, TOOLS_LABELS
 from app.ai_tools import (
+    admin_business_analytics,
+    admin_readonly_sql_query,
+    analyze_my_reservations,
     get_equipment_booked_slots,
     get_lab_booked_slots,
+    get_my_notifications,
     get_my_reservation,
+    manage_proactive_tasks,
     manage_user_memory,
     prepare_cancel_reservation,
+    prepare_coordination_request,
     prepare_equipment_reservation,
     prepare_lab_reservation,
+    prepare_reschedule_reservation,
     recommend_reservation_slots,
     search_lab_equipment,
     search_lab_policies,
@@ -39,6 +48,7 @@ from app.ai_tools import (
 from app.common.exception import BusinessException
 from app.config import BASE_DIR, settings
 from app.services.ai_memory_service import format_user_memory_context
+from app.services.reservation_service import explicit_headcount
 from app.utils.time_utils import today_china_str
 
 logger = logging.getLogger("uvicorn.error")
@@ -56,6 +66,11 @@ AI_TOOLS = [
     recommend_reservation_slots,
     update_active_reservation_draft,
     manage_user_memory,
+    analyze_my_reservations,
+    prepare_reschedule_reservation,
+    prepare_coordination_request,
+    manage_proactive_tasks,
+    get_my_notifications,
 ]
 
 LOCAL_ONLY_TOOLS = [
@@ -66,19 +81,32 @@ LOCAL_ONLY_TOOLS = [
     search_lab_policies,
     update_active_reservation_draft,
     manage_user_memory,
+    analyze_my_reservations,
+    prepare_reschedule_reservation,
+    prepare_coordination_request,
+    manage_proactive_tasks,
+    get_my_notifications,
 ]
+
+ADMIN_TOOLS = [
+    admin_business_analytics,
+    admin_readonly_sql_query,
+]
+ADMIN_TOOL_NAMES = {t.name for t in ADMIN_TOOLS}
 
 MAX_HISTORY_TURNS = 6
 
 
 class ChatState(MessagesState):
     user_id: int
+    user_role: str
     outbox_notices: list[dict[str, str] | str]
     active_task: dict | None
     active_draft: dict | None
     recommendations: list[dict]
     constraints: dict
     user_memory: dict | None
+    recent_reservations: list[dict]
 
 
 @lru_cache(maxsize=1)
@@ -152,7 +180,18 @@ def build_pruned_messages(
 
 
 def _check_verified_id(request):
-    """确定性 ID 溯源护栏：带 ID 的工具调用必须来自本轮合法查询/规划结果，防止模型编造或沿用历史 ID。"""
+    """确定性 ID 溯源护栏 + 管理端 RBAC 工具门禁。"""
+    call = request.tool_call
+    if call["name"] in ADMIN_TOOL_NAMES and request.state.get("user_role") != "admin":
+        return ToolMessage(
+            content=json.dumps(
+                {"error": "权限不足：该管理端分析工具仅限管理员使用。"},
+                ensure_ascii=False,
+            ),
+            name=call["name"],
+            tool_call_id=call["id"],
+            status="error",
+        )
     lookup_rules = {
         "search_lab_equipment": (
             "lab_id",
@@ -191,6 +230,44 @@ def _check_verified_id(request):
         ),
     }
     call = request.tool_call
+    if call["name"] == "prepare_reschedule_reservation":
+        # 仅当显式传入 new_lab_id 或 new_equipment_id 时执行本轮 ID 溯源核实
+        optional_checks = [
+            ("new_lab_id", [("search_open_labs", "labs", "id"), ("recommend_reservation_slots", "recommendations", "lab_id")], "search_open_labs"),
+            ("new_equipment_id", [("search_lab_equipment", "equipment", "id"), ("recommend_reservation_slots", "recommendations", "equipment_id")], "search_lab_equipment"),
+        ]
+        for id_field, sources, primary_lookup in optional_checks:
+            if call["args"].get(id_field) is None:
+                continue
+            source_map = {tn: (lf, ik) for tn, lf, ik in sources}
+            verified_ids = set()
+            for message in reversed(request.state["messages"]):
+                if message.type == "human":
+                    break
+                if not isinstance(message, ToolMessage) or message.name not in source_map or message.status == "error":
+                    continue
+                result = parse_tool_content_json(message.content)
+                if not isinstance(result, dict) or "error" in result:
+                    continue
+                lf, ik = source_map[message.name]
+                for item in result.get(lf, []):
+                    if isinstance(item, dict) and type(item.get(ik)) is int:
+                        verified_ids.add(item[ik])
+            req_id = call["args"].get(id_field)
+            if type(req_id) is not int or req_id not in verified_ids:
+                return ToolMessage(
+                    content=json.dumps(
+                        {
+                            "error": f"{id_field} 尚未通过本轮查询核实，未执行此操作。",
+                            "next_step": f"请先调用 {primary_lookup} 取得真实ID后再重试，或改用关键词让改期工具自动搜索替代方案。",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    name=call["name"],
+                    tool_call_id=call["id"],
+                    status="error",
+                )
+        return None
     rule = lookup_rules.get(call["name"])
     if rule is None:
         return None
@@ -236,18 +313,57 @@ def _check_verified_id(request):
     return None
 
 
+def _plan_request(request):
+    """在本地和 MCP 工具分流之前补齐明确人数，区分时间边界和由起点推算的单个时段。"""
+    call = request.tool_call
+    if call["name"] != "recommend_reservation_slots":
+        return request
+    question = next((str(m.content) for m in reversed(request.state["messages"])
+                     if m.type == "human"), "")
+    args = dict(call["args"])
+    if args.get("replan") is True:
+        previous = request.state.get("constraints") or (request.state.get("active_draft") or {}).get("plan_query")
+        if not previous:
+            return ToolMessage(
+                name=call["name"], tool_call_id=call["id"], status="error",
+                content=json.dumps({"error": "找不到唯一的原规划，请明确日期和资源重新规划。"}, ensure_ascii=False))
+        previous = dict(previous)
+        starts = dict(previous.pop("day_starts", {}) or {})
+        if "reservation_date" in args or "reservation_dates" in args:
+            previous.pop("reservation_date", None)
+            previous.pop("reservation_dates", None)
+            dates = args.get("reservation_dates") or [args.get("reservation_date")]
+            if isinstance(dates, list):
+                starts = {d: t for d, t in starts.items() if d in dates}
+        if starts and ("day_starts" not in args or isinstance(args["day_starts"], dict) and args["day_starts"]):
+            args["day_starts"] = {**starts, **args.get("day_starts", {})}
+        args = {**previous, **args}
+    count = explicit_headcount(question)
+    if count and (args.get("min_capacity") is None or
+                  (type(args["min_capacity"]) is int and args["min_capacity"] < count)):
+        args["min_capacity"] = count
+    # “两点开始两小时”只指定本次起点，可以平移。“最晚四点结束”则需保留。
+    args["lock_window"] = not (
+        re.search(r"(?:点|时|半|[:：]\d{2})\s*开始", question)
+        and not re.search(r"最晚|最迟|最早|之前|以前|前结束|之后|以后|不早|不晚|必须|只能|不得|截止|不能|严格|限定|至|到", question)
+    )
+    return request.override(tool_call={**call, "args": args})
+
+
 def run_tool_with_verified_id(request, execute):
     error_msg = _check_verified_id(request)
     if error_msg is not None:
         return error_msg
-    return execute(request)
+    planned = _plan_request(request)
+    return planned if isinstance(planned, ToolMessage) else execute(planned)
 
 
 async def arun_tool_with_verified_id(request, execute):
     error_msg = _check_verified_id(request)
     if error_msg is not None:
         return error_msg
-    return await execute(request)
+    planned = _plan_request(request)
+    return planned if isinstance(planned, ToolMessage) else await execute(planned)
 
 
 def _format_working_memory_context(state: ChatState) -> str:
@@ -255,22 +371,49 @@ def _format_working_memory_context(state: ChatState) -> str:
     active_draft = state.get("active_draft")
     recs = state.get("recommendations") or []
     active_task = state.get("active_task")
+    recent_res = state.get("recent_reservations") or []
 
     has_active_draft = isinstance(active_draft, dict) and bool(active_draft)
     has_recs = isinstance(recs, list) and len(recs) > 0
-    if not has_active_draft and not has_recs:
+    has_recent = isinstance(recent_res, list) and len(recent_res) > 0
+    query = state.get("constraints") or (active_draft or {}).get("plan_query")
+    if not has_active_draft and not has_recs and not query and not has_recent:
         return ""
 
-    lines = ["当前会话任务工作记忆（服务端实时维护，修改草稿或选定推荐方案时请以此为准）："]
+    lines = ["当前会话任务工作记忆（服务端实时维护，修改草稿、指代已有预约或选定推荐方案时请以此为准）："]
     if isinstance(active_task, dict) and active_task.get("stage"):
         lines.append(f"- 任务阶段：{active_task.get('type', '')} / {active_task.get('stage')}")
 
+    if (active_task or {}).get("recovery"):
+        failure = active_task["recovery"]
+        lines.append(f"- 原方案受阻，未提交：{failure['cause']}。请解释变动并等待用户重新选择。")
+    if query:
+        lines.append(f"- 可增量重排的条件：{json.dumps(query, ensure_ascii=False)}")
+    if has_recent:
+        res_briefs = [
+            f"预约#{r['id']}({r.get('lab_name', '')}"
+            + (f"·{r['equipment_name']}" if r.get("equipment_name") else "")
+            + f", {r.get('date', '')} {r.get('start_time', '')}-{r.get('end_time', '')}, {r.get('status_name', '')})"
+            for r in recent_res[:6]
+            if isinstance(r, dict) and r.get("id")
+        ]
+        if res_briefs:
+            lines.append("- 最近查询/讨论过的本人预约（跨轮指代时可直接对应编号）：" + "；".join(res_briefs))
     if has_active_draft:
-        if active_draft.get("draft_type") == "cancellation":
+        if active_draft.get("items"):
+            lines.append("- 待确认整组（不可拆单）：" + "；".join(
+                f"{i['date']} {i['start_time']}-{i['end_time']} {i['lab_name']} {i.get('equipment_name', '整间')}"
+                for i in active_draft["items"]))
+        elif active_draft.get("draft_type") == "cancellation":
             lines.append(
                 f"- 当前待确认取消草稿：预约#{active_draft.get('reservation_id')} | "
                 f"{active_draft.get('lab_name')} | {active_draft.get('date')} "
                 f"{active_draft.get('start_time')}-{active_draft.get('end_time')}"
+            )
+        elif active_draft.get("draft_type") == "coordination":
+            lines.append(
+                f"- 当前待确认资源协调申请草稿：{active_draft.get('request_type_name', active_draft.get('request_type'))} | "
+                f"关联预约：#{active_draft.get('reservation_id') or '无'} | 原因：{active_draft.get('reason', '')}"
             )
         else:
             eq_part = (
@@ -278,15 +421,27 @@ def _format_working_memory_context(state: ChatState) -> str:
                 if active_draft.get("equipment_name")
                 else "仅预约实验室"
             )
+            reschedule_prefix = ""
+            if isinstance(active_draft.get("reschedule_from"), dict):
+                rf = active_draft["reschedule_from"]
+                reschedule_prefix = (
+                    f"【安全改期：原预约#{rf.get('reservation_id')} "
+                    f"{rf.get('date')} {rf.get('start_time')}-{rf.get('end_time')} → 新方案】"
+                )
             lines.append(
-                f"- 当前待确认预约草稿：{active_draft.get('lab_name')}（{eq_part}）| "
+                f"- 当前待确认预约草稿：{reschedule_prefix}{active_draft.get('lab_name')}（{eq_part}）| "
                 f"{active_draft.get('date')} {active_draft.get('start_time')}-{active_draft.get('end_time')} | "
                 f"备注：{active_draft.get('remark') or '无'}"
             )
 
+        limits = {key: active_draft.get(key) for key in
+                  ("min_capacity", "duration_minutes", "earliest_start", "latest_end")
+                  if active_draft.get(key) is not None}
+        if limits:
+            lines.append(f"- 草稿硬性条件：{limits}")
     if has_recs:
         rec_briefs = []
-        for item in recs[:5]:
+        for item in recs:
             if not isinstance(item, dict):
                 continue
             target = (
@@ -294,13 +449,93 @@ def _format_working_memory_context(state: ChatState) -> str:
                 if item.get("equipment_name")
                 else str(item.get("lab_name", ""))
             )
+            if item.get("sessions"):
+                target = " / ".join(f"{s['date']} {s['start_time']}-{s['end_time']} {s['lab_name']} {s.get('equipment_name') or ''}"
+                                    for s in item["sessions"])
+            if item.get("bundle"):
+                target = "整间和设备同时预约 " + target
+            if item.get("changes"):
+                target += " 变化：" + "；".join(
+                    d["date"] + " " + "、".join(d["details"]) for d in item["changes"])
             rec_briefs.append(
-                f"方案{item.get('rank')}({target}, {item.get('date')} {item.get('start_time')}-{item.get('end_time')})"
+                f"方案{item.get('rank')} candidate_id={item.get('candidate_id', '')} ({target}, {item.get('date')} {item.get('start_time')}-{item.get('end_time')})"
             )
         if rec_briefs:
             lines.append("- 最近推荐方案：" + "；".join(rec_briefs))
 
     return "\n\n" + "\n".join(lines) + "\n"
+
+
+def _turn_plans(messages: list) -> list[dict]:
+    """按本轮工具消息顺序聚合，兼容同批并发、分步调用和 MCP。"""
+    batches = []
+    for msg in reversed(messages):
+        if msg.type == "human":
+            break
+        if not isinstance(msg, ToolMessage) or msg.name not in (
+                "recommend_reservation_slots",
+                "update_active_reservation_draft",
+                "prepare_reschedule_reservation",
+                "analyze_my_reservations",
+        ):
+            continue
+        result = parse_tool_content_json(msg.content)
+        if (msg.status != "error" and isinstance(result, dict) and "error" not in result
+                and isinstance(result.get("recommendations"), list)):
+            batches.append(result)
+            planning = result.get("planning") or {}
+            if planning.get("replan") or planning.get("recovery"):
+                break
+    return batches[::-1]
+
+
+def _merge_candidates(batches: list[dict]) -> list[dict]:
+    cards = []
+    seen = set()
+    for batch in batches:
+        for item in batch["recommendations"]:
+            key = tuple(item.get(k) for k in ("date", "lab_id", "equipment_id", "start_time",
+                                               "end_time", "min_capacity", "earliest_start",
+                                               "latest_end", "duration_minutes"))
+            key += (item.get("bundle"), json.dumps(item.get("sessions"), sort_keys=True))
+            if key not in seen:
+                seen.add(key)
+                card = {**item, "rank": len(cards) + 1}
+                if len(batches) > 1 and batch.get("planning"):
+                    card["plan_query"] = batch["planning"]["query"]
+                cards.append(card)
+    return cards
+
+
+def _extract_recent_reservations(parsed: dict) -> list[dict]:
+    raw_items: list[dict] = []
+    if isinstance(parsed.get("reservation"), dict):
+        raw_items.append(parsed["reservation"])
+    for key in ("list", "schedule", "matches"):
+        if isinstance(parsed.get(key), list):
+            raw_items.extend(r for r in parsed[key] if isinstance(r, dict) and r.get("id"))
+    if isinstance(parsed.get("affected_reservations"), list):
+        for item in parsed["affected_reservations"]:
+            if isinstance(item, dict) and isinstance(item.get("reservation"), dict):
+                raw_items.append(item["reservation"])
+    compact: list[dict] = []
+    seen_ids: set[int] = set()
+    for r in raw_items:
+        rid = r.get("id")
+        if type(rid) is not int or rid in seen_ids or "date" not in r:
+            continue
+        seen_ids.add(rid)
+        compact.append({
+            "id": rid,
+            "lab_name": r.get("lab_name", ""),
+            "equipment_name": r.get("equipment_name"),
+            "date": r.get("date", ""),
+            "start_time": r.get("start_time", ""),
+            "end_time": r.get("end_time", ""),
+            "status": r.get("status"),
+            "status_name": r.get("status_name", ""),
+        })
+    return compact[:8]
 
 
 def _sync_task_state_node(state: ChatState) -> dict:
@@ -332,28 +567,55 @@ def _sync_task_state_node(state: ChatState) -> dict:
         if not isinstance(parsed, dict) or "error" in parsed:
             continue
 
-        if msg.name == "recommend_reservation_slots":
-            recs = parsed.get("recommendations")
-            if isinstance(recs, list):
+        if msg.name in ("get_my_reservation", "analyze_my_reservations"):
+            recent = _extract_recent_reservations(parsed)
+            if recent:
+                updates["recent_reservations"] = recent
+
+        if msg.name in {
+            "recommend_reservation_slots",
+            "update_active_reservation_draft",
+            "prepare_reschedule_reservation",
+            "analyze_my_reservations",
+        } and isinstance(parsed.get("recommendations"), list):
+            if "recommendations" not in updates:
+                batches = _turn_plans(messages)
+                recs = _merge_candidates(batches)
                 updates["recommendations"] = recs
-                args = call_args_by_id.get(msg.tool_call_id)
-                if isinstance(args, dict):
-                    updates["constraints"] = dict(args)
+                planning = batches[0].get("planning", {}) if len(batches) == 1 else {}
+                updates["constraints"] = (planning.get("query") or dict(call_args_by_id.get(msg.tool_call_id, {}))
+                                          if len(batches) == 1 else {})
+                if planning.get("replan"):
+                    updates["active_draft"] = None
                 updates["active_task"] = {
-                    "type": "reservation_planning",
+                    "type": "reservation_reschedule" if planning.get("reschedule_from") else "reservation_planning",
                     "stage": "recommendations_ready" if recs else "no_match",
+                    "multiple_batches": len(batches) > 1,
                     "count": len(recs),
                 }
+                if planning.get("recovery"):
+                    failure = planning["recovery"]
+                    updates["active_task"].update(type="reservation_recovery", stage=failure["status"],
+                                                  recovery=failure, draft_message_id=failure["draftMessageId"])
         elif msg.name in (
             "prepare_lab_reservation",
             "prepare_equipment_reservation",
+            "prepare_reschedule_reservation",
             "update_active_reservation_draft",
         ):
             draft = parsed.get("reservationDraft")
             if isinstance(draft, dict):
                 updates["active_draft"] = {"draft_type": "reservation", **draft}
                 updates["active_task"] = {
-                    "type": "reservation_booking",
+                    "type": "reservation_reschedule" if draft.get("reschedule_from") else "reservation_booking",
+                    "stage": "draft_pending",
+                }
+        elif msg.name == "prepare_coordination_request":
+            draft = parsed.get("coordinationDraft")
+            if isinstance(draft, dict):
+                updates["active_draft"] = {"draft_type": "coordination", **draft}
+                updates["active_task"] = {
+                    "type": "resource_coordination",
                     "stage": "draft_pending",
                 }
         elif msg.name == "manage_user_memory":
@@ -369,12 +631,14 @@ def _sync_task_state_node(state: ChatState) -> dict:
                     "stage": "draft_pending",
                 }
 
+    if updates.get("active_draft"):
+        updates.update(recommendations=[], constraints={})
     return updates
 
 
 def build_agent_graph(tools: list | None = None, checkpointer=None):
-    """唯一统一的 LangGraph 建图工厂：同时支持无状态评测图与持久化（本地/MCP 混合）生产图。"""
-    active_tools = tools if tools is not None else AI_TOOLS
+    """唯一统一的 LangGraph 建图工厂：支持按角色动态绑定工具（RBAC），同时支持无状态评测图与持久化生产图。"""
+    active_tools = list(tools) if tools is not None else list(AI_TOOLS)
     seen_names: set[str] = set()
     dup_names: list[str] = []
     for t in active_tools:
@@ -385,16 +649,28 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
     if dup_names:
         raise ValueError(f"检测到重复注册的 Agent 工具: {dup_names}")
 
+    # 管理员额外绑定只读分析与受控 SQL 工具；普通学生上下文中完全不可见
+    extra_admin = [t for t in ADMIN_TOOLS if t.name not in seen_names]
+    admin_active_tools = active_tools + extra_admin
+    node_tools = admin_active_tools
+
     cached_base_model = None
-    cached_bound_model = None
+    cached_bound_student = None
+    cached_bound_admin = None
 
     async def _chat_node(state: ChatState):
-        nonlocal cached_base_model, cached_bound_model
+        nonlocal cached_base_model, cached_bound_student, cached_bound_admin
         current_date = today_china_str()
+        is_admin = state.get("user_role") == "admin"
+        memory = state.get("user_memory")
+        if (not isinstance(memory, dict) or type(memory.get("userId")) is not int
+                or memory["userId"] != state.get("user_id")):
+            memory = None
         system_content = (
             SYSTEM_PROMPT
+            + (ADMIN_PROMPT_APPENDIX if is_admin else "")
             + f"\n\n当前日期（中国标准时间）：{current_date}\n"
-            + format_user_memory_context(state.get("user_memory"))
+            + format_user_memory_context(memory)
             + _format_working_memory_context(state)
         )
         notices = state.get("outbox_notices") or []
@@ -426,8 +702,14 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
         base_model = get_base_chat_model()
         if base_model is not cached_base_model:
             cached_base_model = base_model
-            cached_bound_model = base_model.bind_tools(active_tools)
-        answer = await cached_bound_model.ainvoke(model_input_messages)
+            cached_bound_student = base_model.bind_tools(active_tools)
+            cached_bound_admin = base_model.bind_tools(admin_active_tools)
+        bound = cached_bound_admin if is_admin else cached_bound_student
+        answer = await bound.ainvoke(model_input_messages)
+        if not answer.tool_calls and isinstance(answer.content, str) and answer.content.strip():
+            guarded = safe_reply(answer.content, state["messages"], parse_tool_content_json)
+            if guarded != answer.content:
+                answer = answer.model_copy(update={"content": guarded})
         return {"messages": [answer]}
 
     g_builder = StateGraph(ChatState)
@@ -435,7 +717,7 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
     g_builder.add_node(
         "tools",
         ToolNode(
-            active_tools,
+            node_tools,
             handle_tool_errors="数据查询暂时不可用，请稍后重试。",
             wrap_tool_call=run_tool_with_verified_id,
             awrap_tool_call=arun_tool_with_verified_id,
@@ -457,7 +739,7 @@ _persistent_graph = None
 
 
 async def load_mcp_tools() -> list:
-    """通过标准 MCP 协议（stdio）动态加载 4 个公共只读资源查询工具。"""
+    """通过标准 MCP 协议（stdio）动态加载 5 个公共只读资源查询工具。"""
     mcp_script = BASE_DIR / "app" / "mcp_server.py"
     client = MultiServerMCPClient(
         {
@@ -536,11 +818,14 @@ def build_chat_result(result: dict) -> dict:
 
     sources = []
     tool_steps = []
+    charts = []
     reservation_draft = None
     cancellation_draft = None
-    recommendations = []
-
+    coordination_draft = None
     messages = result["messages"]
+    batches = _turn_plans(messages)
+    recommendations = _merge_candidates(batches)
+    clear_requested = False
     last_human_idx = -1
     for idx, m in enumerate(messages):
         if getattr(m, "type", None) == "human":
@@ -566,40 +851,64 @@ def build_chat_result(result: dict) -> dict:
                 if label_src and label_src not in sources:
                     sources.append(label_src)
 
+        if (message.name == "manage_user_memory" and not has_error
+                and isinstance(tool_result, dict) and tool_result.get("requiresMemoryClearConfirmation")):
+            clear_requested = True
+
         if (
-            message.name == "recommend_reservation_slots"
+            message.name in ADMIN_TOOL_NAMES
             and not has_error
             and isinstance(tool_result, dict)
+            and isinstance(tool_result.get("charts"), list)
         ):
-            recs = tool_result.get("recommendations")
-            if isinstance(recs, list):
-                recommendations = recs
+            for ch in tool_result["charts"]:
+                if isinstance(ch, dict) and ch.get("items"):
+                    charts.append(ch)
 
         if message.name in (
             "prepare_lab_reservation",
             "prepare_equipment_reservation",
             "prepare_cancel_reservation",
+            "prepare_reschedule_reservation",
+            "prepare_coordination_request",
             "update_active_reservation_draft",
         ):
-            reservation_draft = None
-            cancellation_draft = None
             if not has_error and isinstance(tool_result, dict):
-                reservation_draft = tool_result.get("reservationDraft")
-                cancellation_draft = tool_result.get("cancellationDraft")
+                has_new_draft = any(
+                    tool_result.get(k) is not None
+                    for k in ("reservationDraft", "cancellationDraft", "coordinationDraft")
+                )
+                if has_new_draft or not isinstance(tool_result.get("recommendations"), list):
+                    reservation_draft = tool_result.get("reservationDraft")
+                    cancellation_draft = tool_result.get("cancellationDraft")
+                    coordination_draft = tool_result.get("coordinationDraft")
+            else:
+                reservation_draft = None
+                cancellation_draft = None
+                coordination_draft = None
 
         label = TOOLS_LABELS.get(message.name, message.name)
         status = "未完成" if has_error else "完成"
         tool_steps.append(f"{label}:{status}")
 
-    if reservation_draft is not None or cancellation_draft is not None:
+    if reservation_draft is not None or cancellation_draft is not None or coordination_draft is not None:
         recommendations = []
 
     return {
         "role": "assistant",
-        "content": content.strip(),
+        "content": safe_reply(content, messages, parse_tool_content_json).strip(),
+        "requiresMemoryClearConfirmation": clear_requested,
+        "recommendationsUpdated": bool(batches),
+        "planning": (
+            batches[0].get("planning")
+            if len(batches) == 1 and not (reservation_draft or cancellation_draft or coordination_draft)
+            else None
+        ),
         "sources": sources,
         "toolSteps": tool_steps,
         "reservationDraft": reservation_draft,
         "cancellationDraft": cancellation_draft,
+        "coordinationDraft": coordination_draft,
         "recommendations": recommendations,
+        "charts": charts[:4],
     }

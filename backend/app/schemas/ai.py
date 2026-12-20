@@ -26,7 +26,8 @@ class RenameSessionRequest(BaseModel):
 
 
 class SelectRecommendationRequest(BaseModel):
-    rank: int = Field(ge=1, le=20)
+    rank: int = Field(ge=1)
+    candidate_id: str | None = Field(default=None, max_length=64)
     remark: str = Field(default="", max_length=500)
 
 

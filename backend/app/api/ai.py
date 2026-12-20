@@ -6,6 +6,7 @@ from fastapi import APIRouter
 
 from app.ai import agent as agent_mod
 from app.ai.agent import (
+    ADMIN_TOOLS,
     AI_TOOLS,
     LOCAL_ONLY_TOOLS,
     build_agent_graph,
@@ -17,6 +18,13 @@ from app.ai.agent import (
     init_checkpointer,
 )
 from app.ai.prompts import SYSTEM_PROMPT, TOOLS_LABELS
+from app.api.ai_admin import (
+    get_admin_impact_simulation,
+    get_admin_operations_report,
+    get_admin_review_queue_analysis,
+    get_admin_utilization_analysis,
+    router as admin_analytics_router,
+)
 from app.api.ai_chat import (
     _prepare_chat_execution,
     chat,
@@ -37,6 +45,17 @@ from app.api.ai_meta import (
     get_my_ai_memory,
     router as meta_router,
     update_my_ai_memory,
+)
+from app.api.ai_proactive import (
+    cancel_proactive_task,
+    get_my_proactive_notifications,
+    get_my_proactive_tasks,
+    pause_proactive_task,
+    read_all_notifications,
+    read_single_notification,
+    resume_proactive_task,
+    router as proactive_router,
+    run_proactive_task_now,
 )
 from app.api.ai_sessions import (
     create_ai_session,
@@ -69,6 +88,8 @@ router.include_router(chat_router)
 router.include_router(sessions_router)
 router.include_router(drafts_router)
 router.include_router(meta_router)
+router.include_router(proactive_router)
+router.include_router(admin_analytics_router)
 
 
 def __getattr__(name: str):
@@ -79,6 +100,7 @@ def __getattr__(name: str):
 
 
 __all__ = [
+    "ADMIN_TOOLS",
     "AI_TOOLS",
     "LOCAL_ONLY_TOOLS",
     "RESERVATION_STATUS_NAMES",
@@ -89,6 +111,7 @@ __all__ = [
     "build_agent_graph",
     "build_chat_result",
     "build_pruned_messages",
+    "cancel_proactive_task",
     "chat",
     "chat_stream",
     "close_checkpointer",
@@ -98,15 +121,26 @@ __all__ = [
     "delete_my_ai_memory",
     "dismiss_draft",
     "encode_sse",
+    "get_admin_impact_simulation",
+    "get_admin_operations_report",
+    "get_admin_review_queue_analysis",
+    "get_admin_utilization_analysis",
     "get_ai_session_messages",
     "get_my_ai_memory",
+    "get_my_proactive_notifications",
+    "get_my_proactive_tasks",
     "get_persistent_graph",
     "graph",
     "init_checkpointer",
     "list_ai_sessions",
+    "pause_proactive_task",
+    "read_all_notifications",
+    "read_single_notification",
     "rename_ai_session",
+    "resume_proactive_task",
     "router",
     "run_outbox_sync_loop",
+    "run_proactive_task_now",
     "select_recommendation",
     "sync_pending_outbox_for_session",
     "update_my_ai_memory",

@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, reactive, ref, watch, nextTick } from 'vue'
+import { computed, onMounted, reactive, ref, watch, nextTick } from 'vue'
 import request from '@/utils/request'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import MarkdownIt from 'markdown-it'
@@ -30,18 +30,103 @@ const chatContainer = ref(null)
 const sending = ref(false)
 const submittingReservation = ref(false)
 const submittingCancellation = ref(false)
+const submittingCoordination = ref(false)
 const selectingRecommendation = ref(false)
 let abortController = null
 
 // 待确认草稿及其关联的 MySQL 消息 ID（用于跨刷新恢复和状态回写）
 const pendingReservation = ref(null)
 const pendingCancellation = ref(null)
+const pendingCoordination = ref(null)
 const pendingMessageId = ref(null)
+const activePlanId = ref(null)
+const retryingOriginal = computed(() => !!pendingMessageId.value && chatMessages.value.some(
+  (m) => m.planning?.recovery?.draftMessageId === pendingMessageId.value
+))
+
+function closeRecovery(draftId) {
+  const current = chatMessages.value.find((m) => m.id === activePlanId.value)
+  if (current?.planning?.recovery?.draftMessageId === draftId) activePlanId.value = null
+}
+
+function showRecovery(error) {
+  const reply = error?.data?.recoveryMessage
+  if (!reply?.id || !reply.planning?.recovery) return false
+  if (!chatMessages.value.some((m) => m.id === reply.id)) {
+    chatMessages.value.push({ ...reply, progressText: '', failed: false })
+  }
+  activePlanId.value = reply.recommendations?.length ? reply.id : null
+  nextTick(() => {
+    chatContainer.value?.querySelector('[data-recovery="' + reply.id + '"]')
+      ?.scrollIntoView({ block: 'nearest' })
+  })
+  ElMessage.warning(reply.recommendations?.length ? '原方案未提交，请核对备选' : '原方案未提交，请调整条件')
+  return true
+}
 
 // 跨会话长期记忆抽屉状态
 const memoryDrawerVisible = ref(false)
 const loadingMemory = ref(false)
 const savingMemory = ref(false)
+
+// 主动式后台任务与站内通知抽屉状态
+const proactiveDrawerVisible = ref(false)
+const proactiveTab = ref('notifications')
+const loadingProactive = ref(false)
+const proactiveTasks = ref([])
+const proactiveNotifications = ref([])
+const unreadNotificationCount = ref(0)
+
+async function refreshProactiveData(silent = false) {
+  if (!silent) loadingProactive.value = true
+  try {
+    const [tasksRes, notifRes] = await Promise.all([
+      request.get('/api/ai/tasks'),
+      request.get('/api/ai/notifications')
+    ])
+    proactiveTasks.value = tasksRes.data?.list || []
+    proactiveNotifications.value = notifRes.data?.list || []
+    unreadNotificationCount.value = notifRes.data?.unreadCount || 0
+  } catch (error) {
+    if (!silent) ElMessage.error(error.message || '加载后台任务与提醒失败')
+  } finally {
+    if (!silent) loadingProactive.value = false
+  }
+}
+
+async function openProactiveDrawer() {
+  proactiveDrawerVisible.value = true
+  await refreshProactiveData(false)
+}
+
+async function operateProactiveTask(taskId, action) {
+  try {
+    const res = await request.post(`/api/ai/tasks/${taskId}/${action}`)
+    ElMessage.success(res.message || '操作成功')
+    await refreshProactiveData(false)
+  } catch (error) {
+    ElMessage.error(error.message || '操作后台任务失败')
+  }
+}
+
+async function markNotificationAsRead(notificationId) {
+  try {
+    await request.post(`/api/ai/notifications/${notificationId}/read`)
+    await refreshProactiveData(false)
+  } catch (error) {
+    ElMessage.error(error.message || '标记已读失败')
+  }
+}
+
+async function markAllNotificationsAsRead() {
+  try {
+    const res = await request.post('/api/ai/notifications/read-all')
+    ElMessage.success(res.message || '已全部标记为已读')
+    await refreshProactiveData(false)
+  } catch (error) {
+    ElMessage.error(error.message || '操作失败')
+  }
+}
 const memoryForm = reactive({
   enabled: true,
   auto_learn: true,
@@ -112,8 +197,11 @@ async function clearMemoryForm() {
     memoryForm.default_remark = ''
     memoryForm.custom_notes = ''
     ElMessage.success('偏好记忆已清空')
-  } catch {
-    // 取消或报错
+    for (const msg of chatMessages.value) msg.requiresMemoryClearConfirmation = false
+  } catch (error) {
+    if (error !== 'cancel' && error !== 'close') {
+      ElMessage.error(error?.message || '未能清空偏好，请稍后重试')
+    }
   } finally {
     savingMemory.value = false
   }
@@ -124,6 +212,7 @@ function isBusy() {
     sending.value ||
     submittingReservation.value ||
     submittingCancellation.value ||
+    submittingCoordination.value ||
     selectingRecommendation.value
   )
 }
@@ -158,19 +247,26 @@ async function selectSession(sessionId) {
       sources: m.sources || [],
       toolSteps: m.toolSteps || [],
       recommendations: m.recommendations || [],
+      charts: m.charts || [],
+      planning: m.planning,
       progressText: '',
       failed: false
     }))
 
+    const latestPlanOrDraft = list.findLast((m) => m.recommendationsUpdated || m.draftStatus)
+    activePlanId.value = latestPlanOrDraft?.recommendations?.length ? latestPlanOrDraft.id : null
+
     // 查找会话中最新一条待确认（pending）草稿卡片，避免普通追问后刷新丢失
     pendingReservation.value = null
     pendingCancellation.value = null
+    pendingCoordination.value = null
     pendingMessageId.value = null
     for (let i = list.length - 1; i >= 0; i -= 1) {
       const m = list[i]
       if (m && m.role === 'assistant' && m.draftStatus === 'pending') {
         pendingReservation.value = m.reservationDraft || null
         pendingCancellation.value = m.cancellationDraft || null
+        pendingCoordination.value = m.coordinationDraft || null
         pendingMessageId.value = m.id
         break
       }
@@ -225,9 +321,11 @@ async function dismissDraft() {
   try {
     if (msgId) {
       await request.post(`/api/ai/messages/${msgId}/dismiss-draft`)
+      closeRecovery(msgId)
     }
     pendingReservation.value = null
     pendingCancellation.value = null
+    pendingCoordination.value = null
     pendingMessageId.value = null
   } catch (error) {
     ElMessage.error(error.message || '取消草稿失败')
@@ -256,15 +354,33 @@ function handleStreamEvent(event, assistantMessage) {
     assistantMessage.sources = event.sources || []
     assistantMessage.toolSteps = event.toolSteps || []
     assistantMessage.recommendations = event.recommendations || []
+    assistantMessage.charts = event.charts || []
+    assistantMessage.planning = event.planning
+    if (event.planning?.replan) {
+      pendingReservation.value = null
+      pendingCancellation.value = null
+      pendingCoordination.value = null
+      pendingMessageId.value = null
+    }
     assistantMessage.id = event.messageId || null
+    assistantMessage.requiresMemoryClearConfirmation = !!event.requiresMemoryClearConfirmation
+    if (
+      event.recommendationsUpdated ||
+      event.reservationDraft ||
+      event.cancellationDraft ||
+      event.coordinationDraft
+    ) {
+      activePlanId.value = event.recommendations?.length ? event.messageId : null
+    }
 
     if (event.sessionId) {
       currentSessionId.value = event.sessionId
     }
 
-    if (event.reservationDraft || event.cancellationDraft) {
+    if (event.reservationDraft || event.cancellationDraft || event.coordinationDraft) {
       pendingReservation.value = event.reservationDraft || null
       pendingCancellation.value = event.cancellationDraft || null
+      pendingCoordination.value = event.coordinationDraft || null
       pendingMessageId.value = event.messageId || null
     }
   }
@@ -305,7 +421,35 @@ async function confirmReservation() {
   try {
     // 由后端单事务执行校验、行锁建单、幂等绑定、生成权威回执并落盘 Outbox 同步 Agent 记忆
     const result = await request.post(`/api/ai/messages/${msgId}/confirm-draft`)
+    closeRecovery(msgId)
     pendingReservation.value = null
+    pendingMessageId.value = null
+    if (result.data?.receipt) {
+      chatMessages.value.push({
+        id: result.data.receiptMessageId || undefined,
+        role: 'assistant',
+        content: result.data.receipt
+      })
+    }
+    ElMessage.success(
+      result.data?.checkpointSynced === false
+        ? `${result.message}（对话记忆将自动补偿同步）`
+        : result.message
+    )
+  } catch (error) {
+    if (!showRecovery(error)) ElMessage.error(error.message)
+  } finally {
+    submittingReservation.value = false
+  }
+}
+
+async function confirmCoordination() {
+  if (!pendingCoordination.value || !pendingMessageId.value || isBusy()) return
+  const msgId = pendingMessageId.value
+  submittingCoordination.value = true
+  try {
+    const result = await request.post(`/api/ai/messages/${msgId}/confirm-draft`)
+    pendingCoordination.value = null
     pendingMessageId.value = null
     if (result.data?.receipt) {
       chatMessages.value.push({
@@ -322,7 +466,7 @@ async function confirmReservation() {
   } catch (error) {
     ElMessage.error(error.message)
   } finally {
-    submittingReservation.value = false
+    submittingCoordination.value = false
   }
 }
 
@@ -332,8 +476,10 @@ async function selectRecommendationPlan(messageId, rec) {
   try {
     const res = await request.post(`/api/ai/messages/${messageId}/select-recommendation`, {
       rank: rec.rank,
+      candidate_id: rec.candidate_id,
       remark: ''
     })
+    activePlanId.value = null
     const draftMsg = res.data?.message
     if (draftMsg) {
       chatMessages.value.push({
@@ -349,10 +495,11 @@ async function selectRecommendationPlan(messageId, rec) {
     }
     pendingReservation.value = res.data?.reservationDraft || null
     pendingCancellation.value = null
+    pendingCoordination.value = null
     pendingMessageId.value = res.data?.messageId || null
     ElMessage.success(res.message || '已生成待确认预约卡片')
   } catch (error) {
-    ElMessage.error(error.message || '选择方案失败')
+    if (!showRecovery(error)) ElMessage.error(error.message || '选择方案失败')
   } finally {
     selectingRecommendation.value = false
   }
@@ -361,8 +508,10 @@ async function selectRecommendationPlan(messageId, rec) {
 function startNewChat() {
   if (isBusy()) return
   currentSessionId.value = null
+  activePlanId.value = null
   pendingReservation.value = null
   pendingCancellation.value = null
+  pendingCoordination.value = null
   pendingMessageId.value = null
   chatMessages.value = []
   inputText.value = ''
@@ -406,6 +555,7 @@ async function sendMessage() {
     sources: [],
     toolSteps: [],
     recommendations: [],
+    charts: [],
     failed: false
   })
   chatMessages.value.push(assistantMessage)
@@ -426,8 +576,9 @@ async function sendMessage() {
       handleStreamEvent(event, assistantMessage)
     })
 
-    // 刷新左侧会话列表（新会话标题或排序更新）
+    // 刷新左侧会话列表（新会话标题或排序更新）与主动提醒未读数
     await loadSessions(false)
+    refreshProactiveData(true)
   } catch (error) {
     if (error.name === 'AbortError') {
       assistantMessage.progressText = '已停止生成'
@@ -445,6 +596,7 @@ async function sendMessage() {
 
 onMounted(() => {
   loadSessions(true)
+  refreshProactiveData(true)
 })
 </script>
 
@@ -458,6 +610,9 @@ onMounted(() => {
       </div>
 
       <div class="heading-actions">
+        <button type="button" class="secondary-button" :disabled="isBusy()" @click="openProactiveDrawer">
+          监控与提醒{{ unreadNotificationCount > 0 ? ` (${unreadNotificationCount})` : '' }}
+        </button>
         <button type="button" class="secondary-button" :disabled="isBusy()" @click="openMemoryDrawer">
           偏好记忆
         </button>
@@ -540,6 +695,32 @@ onMounted(() => {
 
               <p v-else class="message-bubble">{{ message.content }}</p>
 
+              <el-button
+                v-if="message.requiresMemoryClearConfirmation && index === chatMessages.length - 1"
+                type="danger"
+                plain
+                :disabled="isBusy() || savingMemory"
+                @click="clearMemoryForm"
+              >
+                清空偏好
+              </el-button>
+
+              <div v-if="message.planning?.recovery" class="recovery-summary"
+                   :data-recovery="message.id" role="status">
+                <strong>{{ message.planning.recovery.date }} · 原方案未提交</strong>
+                <span v-if="message.recommendations?.length">
+                  选择备选只会生成待确认草稿，核对后再提交。
+                </span>
+                <span v-else>没有符合全部条件的备选。请告诉我可以调整哪项要求。</span>
+              </div>
+              <section v-if="message.planning?.availability?.length" class="plan-summary">
+                <strong>{{ message.planning.query.date_mode === 'all' ? '每天都约' : '任选一天' }}</strong>
+                <span v-for="d in message.planning.availability" :key="d.date"
+                      :class="{ unavailable: !d.count }" :title="d.reason">
+                  {{ d.date }} · {{ d.count ? '单日可选 ' + d.count : '无可用时段' }}
+                </span>
+                <p v-if="!message.recommendations?.length && !message.planning.recovery">{{ message.planning.message }}</p>
+              </section>
               <!-- 结构化智能推荐卡片 -->
               <div
                 v-if="message.role === 'assistant' && message.recommendations?.length"
@@ -551,28 +732,94 @@ onMounted(() => {
                   class="recommendation-card"
                 >
                   <div class="rec-header">
-                    <span class="rec-rank">推荐方案 {{ rec.rank }}</span>
-                    <span class="rec-time">{{ rec.date }} {{ rec.start_time }}–{{ rec.end_time }}</span>
-                  </div>
-                  <div class="rec-title">{{ rec.lab_name }}</div>
-                  <div class="rec-meta">
-                    <span v-if="rec.equipment_name" class="rec-tag rec-tag-eq">
-                      设备：{{ rec.equipment_name }}
+                    <span class="rec-rank">
+                      {{ rec.reschedule_from ? `改期备选 ${rec.rank}` : `推荐方案 ${rec.rank}` }}
                     </span>
-                    <span v-else class="rec-tag">仅预约实验室</span>
-                    <span>{{ rec.location }}</span>
-                    <span>容纳 {{ rec.capacity }} 人</span>
+                    <span v-if="rec.sessions" class="rec-time">
+                      {{ rec.sessions.length }} 天 · {{ rec.sessions.length * (rec.bundle ? 2 : 1) }} 笔申请
+                    </span>
+                    <span v-else class="rec-time">{{ rec.date }} {{ rec.start_time }}–{{ rec.end_time }}</span>
                   </div>
+                  <div v-for="slot in (rec.sessions || [rec])" :key="slot.date" class="plan-slot">
+                    <div v-if="rec.sessions" class="rec-time">
+                      {{ slot.date }}　{{ slot.start_time }}–{{ slot.end_time }}
+                    </div>
+                    <div class="rec-title">{{ slot.lab_name }}</div>
+                    <div class="rec-meta">
+                      <span v-if="slot.equipment_name" class="rec-tag rec-tag-eq">
+                        {{ rec.bundle ? '整间 + ' : '仅设备 · ' }}{{ slot.equipment_name }}
+                      </span>
+                      <span v-else class="rec-tag">仅预约实验室</span>
+                      <span>{{ slot.location }}</span>
+                      <span>容纳 {{ slot.capacity }} 人</span>
+                    </div>
+                  </div>
+                  <div v-if="rec.changes?.length" class="rec-changes">
+                    <div v-for="diff in rec.changes" :key="diff.date">
+                      <strong>{{ diff.date }}</strong>　{{ diff.details.join('，') }}
+                    </div>
+                    <div v-if="rec.kept_dates?.length">保持不变 · {{ rec.kept_dates.join('、') }}</div>
+                  </div>
+                  <div v-if="rec.policy_notice" class="rec-reason">{{ rec.policy_notice }}</div>
                   <div v-if="rec.match_reason" class="rec-reason">✓ {{ rec.match_reason }}</div>
                   <div class="rec-footer">
                     <button
                       type="button"
                       class="rec-select-btn"
-                      :disabled="isBusy() || !message.id"
+                      :disabled="isBusy() || !message.id || activePlanId !== message.id"
                       @click="selectRecommendationPlan(message.id, rec)"
                     >
-                      {{ selectingRecommendation ? '正在核验...' : '选择此方案' }}
+                      {{ activePlanId !== message.id ? '历史方案' : selectingRecommendation ? '正在核验...' : rec.changes ? '选择此备选' : '选择此方案' }}
                     </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 管理端结构化数据分析可视化图表 -->
+              <div
+                v-if="message.role === 'assistant' && message.charts?.length"
+                class="analytics-charts"
+              >
+                <div
+                  v-for="(chart, cIdx) in message.charts"
+                  :key="`${message.id || index}-chart-${cIdx}`"
+                  class="analytics-chart-card"
+                >
+                  <div class="analytics-chart-header">
+                    <strong>{{ chart.title }}</strong>
+                    <span v-if="chart.unit" class="analytics-chart-unit">单位：{{ chart.unit }}</span>
+                  </div>
+                  <div class="analytics-bar-list">
+                    <div
+                      v-for="(pt, pIdx) in chart.items"
+                      :key="pIdx"
+                      class="analytics-bar-row"
+                    >
+                      <span class="analytics-bar-label" :title="pt.label">{{ pt.label }}</span>
+                      <div class="analytics-bar-track">
+                        <div
+                          class="analytics-bar-fill"
+                          :style="{
+                            width: `${Math.min(
+                              100,
+                              Math.max(
+                                pt.value > 0 ? 4 : 0,
+                                (pt.value /
+                                  Math.max(
+                                    1,
+                                    ...chart.items.map((x) => Number(x.value) || 0)
+                                  )) *
+                                  100
+                              )
+                            )}%`
+                          }"
+                        ></div>
+                      </div>
+                      <span class="analytics-bar-val">
+                        {{ pt.value }}{{ chart.unit || '' }}
+                        <small v-if="pt.detail" class="analytics-bar-detail">({{ pt.detail }})</small>
+                      </span>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -599,14 +846,46 @@ onMounted(() => {
         </div>
 
         <div v-if="pendingReservation" class="reservation-preview">
-          <strong>预约资料确认</strong>
-
-          <p>实验室：{{ pendingReservation.lab_name }}</p>
-          <p v-if="pendingReservation.equipment_name">
-            设备：{{ pendingReservation.equipment_name }}
+          <p v-if="retryingOriginal" class="retry-notice">原草稿暂未提交。重试会再次核验并提交下方原方案，选择备选会替换这份草稿。</p>
+          <template v-if="pendingReservation.items?.length">
+            <strong>整组预约确认 · {{ pendingReservation.items.length }} 笔申请</strong>
+            <p>一次提交全部明细，任一项冲突则整组不提交。提交后由管理员逐笔审核。</p>
+            <ol class="draft-items">
+              <li v-for="(row, idx) in pendingReservation.items" :key="idx">
+                {{ row.date }}　{{ row.start_time }}–{{ row.end_time }}　{{ row.lab_name }} ·
+                {{ row.equipment_name || '整间实验室' }}
+              </li>
+            </ol>
+          </template>
+          <template v-else>
+            <strong>{{ pendingReservation.reschedule_from ? '安全改期确认' : '预约资料确认' }}</strong>
+            <p v-if="pendingReservation.reschedule_from" class="retry-notice">
+              原预约 #{{ pendingReservation.reschedule_from.reservation_id }}（{{
+                pendingReservation.reschedule_from.lab_name
+              }}{{
+                pendingReservation.reschedule_from.equipment_name
+                  ? ` · ${pendingReservation.reschedule_from.equipment_name}`
+                  : ''
+              }}，{{ pendingReservation.reschedule_from.date }}
+              {{ pendingReservation.reschedule_from.start_time }}–{{
+                pendingReservation.reschedule_from.end_time
+              }}）{{
+                pendingReservation.reschedule_from.cancel_original !== false
+                  ? '将在新申请校验通过后同步取消，校验失败则原预约不受影响。'
+                  : '将按要求保留，仅新增下方申请。'
+              }}
+            </p>
+            <p>实验室：{{ pendingReservation.lab_name }}</p>
+            <p v-if="pendingReservation.equipment_name">设备：{{ pendingReservation.equipment_name }}</p>
+            <p>日期：{{ pendingReservation.date }}</p>
+            <p>时段：{{ pendingReservation.start_time }} 至 {{ pendingReservation.end_time }}</p>
+          </template>
+          <p v-if="pendingReservation.min_capacity">至少容纳 {{ pendingReservation.min_capacity }} 人</p>
+          <p v-if="pendingReservation.earliest_start || pendingReservation.latest_end">
+            限定时段：{{ pendingReservation.earliest_start || '00:00' }} 至 {{ pendingReservation.latest_end || '23:59' }}
           </p>
-          <p>日期：{{ pendingReservation.date }}</p>
-          <p>时段：{{ pendingReservation.start_time }} 至 {{ pendingReservation.end_time }}</p>
+          <p v-if="pendingReservation.duration_minutes">连续使用 {{ pendingReservation.duration_minutes }} 分钟</p>
+          <p v-if="pendingReservation.policy_notice" role="alert">{{ pendingReservation.policy_notice }}</p>
           <p>备注：{{ pendingReservation.remark || '无' }}</p>
 
           <div class="reservation-actions">
@@ -616,10 +895,20 @@ onMounted(() => {
               :disabled="isBusy()"
               @click="confirmReservation"
             >
-              {{ submittingReservation ? '正在提交...' : '确认提交' }}
+              {{
+                submittingReservation
+                  ? '正在提交...'
+                  : retryingOriginal
+                    ? '重试提交原方案'
+                    : pendingReservation.reschedule_from
+                      ? '确认改期并提交'
+                      : pendingReservation.items
+                        ? '确认提交整组'
+                        : '确认提交'
+              }}
             </button>
 
-            <el-button :disabled="isBusy()" @click="dismissDraft"> 取消 </el-button>
+            <el-button :disabled="isBusy()" @click="dismissDraft">{{ retryingOriginal ? '放弃原草稿和备选' : '取消' }}</el-button>
           </div>
         </div>
 
@@ -648,6 +937,39 @@ onMounted(() => {
             </button>
 
             <el-button :disabled="isBusy()" @click="dismissDraft"> 保留预约 </el-button>
+          </div>
+        </div>
+
+        <div v-if="pendingCoordination" class="reservation-preview">
+          <strong>确认提交资源协调申请</strong>
+          <p>申请类型：{{ pendingCoordination.request_type_name || pendingCoordination.request_type }}</p>
+          <p v-if="pendingCoordination.reservation_summary">
+            关联预约：#{{ pendingCoordination.reservation_summary.id }}
+            {{ pendingCoordination.reservation_summary.lab_name
+            }}{{
+              pendingCoordination.reservation_summary.equipment_name
+                ? ` · ${pendingCoordination.reservation_summary.equipment_name}`
+                : ''
+            }}（{{ pendingCoordination.reservation_summary.date }}
+            {{ pendingCoordination.reservation_summary.start_time }}–{{
+              pendingCoordination.reservation_summary.end_time
+            }}）
+          </p>
+          <p>申请原因：{{ pendingCoordination.reason }}</p>
+          <p v-if="pendingCoordination.desired_change">期望协调：{{ pendingCoordination.desired_change }}</p>
+          <p class="retry-notice">提交后将进入管理员待处理队列，不代表已完成换机或审批通过。</p>
+
+          <div class="reservation-actions">
+            <button
+              type="button"
+              class="primary-button"
+              :disabled="isBusy()"
+              @click="confirmCoordination"
+            >
+              {{ submittingCoordination ? '正在提交...' : '确认提交协调申请' }}
+            </button>
+
+            <el-button :disabled="isBusy()" @click="dismissDraft">取消</el-button>
           </div>
         </div>
 
@@ -747,6 +1069,124 @@ onMounted(() => {
           </el-button>
         </div>
       </template>
+    </el-drawer>
+
+    <el-drawer
+      v-model="proactiveDrawerVisible"
+      title="后台监控任务与主动提醒"
+      size="460px"
+      :destroy-on-close="false"
+    >
+      <p class="memory-tip">
+        你可以在对话中委托助手盯着空闲时段、预约开始前提醒或追踪审核结果；后台任务仅主动发送提醒，不会自动替你提交预约。
+      </p>
+      <el-tabs v-model="proactiveTab" v-loading="loadingProactive">
+        <el-tab-pane :label="`站内提醒 (${unreadNotificationCount} 未读)`" name="notifications">
+          <div style="display: flex; justify-content: flex-end; margin-bottom: 10px">
+            <el-button
+              size="small"
+              :disabled="unreadNotificationCount === 0"
+              @click="markAllNotificationsAsRead"
+            >
+              全部标记已读
+            </el-button>
+          </div>
+          <p v-if="!proactiveNotifications.length" class="sidebar-empty">暂无主动提醒</p>
+          <div
+            v-for="item in proactiveNotifications"
+            :key="item.id"
+            class="reservation-preview"
+            style="margin-bottom: 10px"
+          >
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+              <strong>{{ item.title }}</strong>
+              <el-tag size="small" :type="item.isRead ? 'info' : 'warning'">
+                {{ item.isRead ? '已读' : '未读' }}
+              </el-tag>
+            </div>
+            <p style="white-space: pre-line; margin-top: 6px">{{ item.content }}</p>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 8px">
+              <small>{{ item.createTime }}</small>
+              <el-button
+                v-if="!item.isRead"
+                size="small"
+                type="primary"
+                link
+                @click="markNotificationAsRead(item.id)"
+              >
+                标为已读
+              </el-button>
+            </div>
+          </div>
+        </el-tab-pane>
+
+        <el-tab-pane :label="`后台任务 (${proactiveTasks.length})`" name="tasks">
+          <p v-if="!proactiveTasks.length" class="sidebar-empty">暂无委托的后台任务</p>
+          <div
+            v-for="task in proactiveTasks"
+            :key="task.id"
+            class="reservation-preview"
+            style="margin-bottom: 10px"
+          >
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+              <strong>#{{ task.id }} {{ task.title }}</strong>
+              <el-tag
+                size="small"
+                :type="
+                  task.status === 'active'
+                    ? 'success'
+                    : task.status === 'paused'
+                      ? 'warning'
+                      : task.status === 'failed'
+                        ? 'danger'
+                        : 'info'
+                "
+              >
+                {{ task.statusName }}
+              </el-tag>
+            </div>
+            <p>类型：{{ task.taskTypeName }} · 已触发 {{ task.triggerCount }} 次</p>
+            <p v-if="task.expiresAt">有效期至：{{ task.expiresAt }}</p>
+            <p v-if="task.lastError" role="alert">最近异常：{{ task.lastError }}</p>
+            <div class="reservation-actions" style="margin-top: 8px">
+              <el-button
+                v-if="task.status === 'active'"
+                size="small"
+                type="primary"
+                plain
+                @click="operateProactiveTask(task.id, 'run-now')"
+              >
+                立即检查
+              </el-button>
+              <el-button
+                v-if="task.status === 'active'"
+                size="small"
+                @click="operateProactiveTask(task.id, 'pause')"
+              >
+                暂停
+              </el-button>
+              <el-button
+                v-if="task.status === 'paused'"
+                size="small"
+                type="success"
+                plain
+                @click="operateProactiveTask(task.id, 'resume')"
+              >
+                恢复
+              </el-button>
+              <el-button
+                v-if="task.status === 'active' || task.status === 'paused' || task.status === 'failed'"
+                size="small"
+                type="danger"
+                plain
+                @click="operateProactiveTask(task.id, 'cancel')"
+              >
+                取消任务
+              </el-button>
+            </div>
+          </div>
+        </el-tab-pane>
+      </el-tabs>
     </el-drawer>
   </div>
 </template>
@@ -1050,6 +1490,50 @@ onMounted(() => {
   line-height: 1.6;
 }
 
+.recovery-summary, .rec-changes {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: #fff4e6;
+  color: #874310;
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.recovery-summary strong { display: block; }
+.rec-changes { margin-top: 0; background: #eef3ff; color: #344d94; }
+.retry-notice { color: #874310; font-size: 13px; }
+.plan-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  color: #374769;
+  font-size: 13px;
+}
+.plan-summary span {
+  padding: 5px 10px;
+  background: #e7f6f1;
+  color: #11654e;
+  border-radius: 6px;
+}
+.plan-summary .unavailable {
+  background: #fff0e3;
+  color: #903e12;
+}
+.plan-summary p { flex-basis: 100%; margin: 0; }
+.plan-slot { display: grid; gap: 5px; }
+.plan-slot + .plan-slot { border-top: 1px solid #e5e9f4; padding-top: 10px; }
+.draft-items {
+  padding-left: 24px;
+  margin: 8px 0;
+  max-height: 18vh;
+  overflow-y: auto;
+  line-height: 1.8;
+  font-variant-numeric: tabular-nums;
+}
+.reservation-preview:has(.draft-items) { max-height: 47vh; overflow-y: auto; }
 .recommendation-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
@@ -1175,5 +1659,80 @@ onMounted(() => {
   justify-content: space-between;
   align-items: center;
   width: 100%;
+}
+
+.analytics-charts {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.analytics-chart-card {
+  padding: 12px 14px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+}
+
+.analytics-chart-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+  font-size: 13px;
+  color: #1e293b;
+}
+
+.analytics-chart-unit {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.analytics-bar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.analytics-bar-row {
+  display: grid;
+  grid-template-columns: 120px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.analytics-bar-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #334155;
+}
+
+.analytics-bar-track {
+  height: 10px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.analytics-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #5d73e8, #38bdf8);
+  transition: width 0.25s ease;
+}
+
+.analytics-bar-val {
+  color: #0f172a;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.analytics-bar-detail {
+  color: #64748b;
+  font-weight: 400;
+  margin-left: 4px;
 }
 </style>

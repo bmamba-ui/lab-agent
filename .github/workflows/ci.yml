@@ -32,6 +32,24 @@ jobs:
       - name: Run isolated SQLite + MemorySaver CI test suite
         run: python backend/tests/run_ci_tests.py
 
+      - name: Check agent constraints, recommendation lifecycle and confirmations
+        run: python backend/tests/test_agent_phase1.py
+
+      - name: Check joint planning, replanning and grouped confirmation
+        run: python backend/tests/test_agent_phase2.py
+
+      - name: Check conflict recovery and explicit re-confirmation
+        run: python backend/tests/test_agent_phase3.py
+
+      - name: Check reservation full lifecycle, safe reschedule and coordination
+        run: python backend/tests/test_agent_phase4.py
+
+      - name: Check proactive agent tasks, event hooks, dedup and retry
+        run: python backend/tests/test_agent_phase5.py
+
+      - name: Check admin analytics, RBAC isolation, what-if simulation and safe SQL
+        run: python backend/tests/test_agent_phase6.py
+
   frontend-ci:
     name: Frontend Build & Smoke Check
     runs-on: ubuntu-latest

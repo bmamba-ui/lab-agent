@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 
 from fastapi import APIRouter, Depends
@@ -14,6 +15,7 @@ from openai import APIError, AuthenticationError
 
 from app.ai.agent import build_chat_result, get_persistent_graph, graph
 from app.ai.prompts import TOOLS_LABELS
+from app.ai.response_guard import risky_sentence
 from app.common.exception import BusinessException
 from app.common.response import Response
 from app.config import settings
@@ -41,7 +43,7 @@ def encode_sse(payload: dict) -> str:
     return f"data:{json_text}\n\n"
 
 
-def _prepare_chat_execution(data: ChatRequest, user_id: int):
+def _prepare_chat_execution(data: ChatRequest, user_id: int, user_role: str = "student"):
     """解析请求并决定走「持久化会话模式」还是「旧版无状态兼容模式」。"""
     use_persistent = data.session_id is not None or data.message is not None
 
@@ -58,7 +60,7 @@ def _prepare_chat_execution(data: ChatRequest, user_id: int):
             history.append({"role": m.role, "content": text})
         return (
             graph,
-            {"messages": history, "user_id": user_id},
+            {"messages": history, "user_id": user_id, "user_role": user_role},
             {"recursion_limit": 24},
             None,
             None,
@@ -96,7 +98,11 @@ def _prepare_chat_execution(data: ChatRequest, user_id: int):
 
     return (
         get_persistent_graph(),
-        {"messages": [{"role": "user", "content": user_text}], "user_id": user_id},
+        {
+            "messages": [{"role": "user", "content": user_text}],
+            "user_id": user_id,
+            "user_role": user_role,
+        },
         {"configurable": {"thread_id": thread_id}, "recursion_limit": 24},
         session_id,
         session_title,
@@ -113,7 +119,7 @@ async def chat(data: ChatRequest, current_user: User = Depends(get_current_user)
         raise BusinessException(code=409, message="当前会话正在生成回答，请稍后再试")
 
     target_graph, graph_input, graph_config, session_id, session_title = (
-        _prepare_chat_execution(data, current_user.id)
+        _prepare_chat_execution(data, current_user.id, current_user.role)
     )
     if lock is None and session_id is not None:
         lock = _get_session_lock(session_id)
@@ -183,6 +189,7 @@ async def chat_stream(
     data: ChatRequest, current_user: User = Depends(get_current_user)
 ):
     user_id = current_user.id
+    user_role = current_user.role
 
     async def generate_events():
         lock = None
@@ -202,7 +209,7 @@ async def chat_stream(
                 acquired = True
 
             target_graph, graph_input, graph_config, session_id, session_title = (
-                _prepare_chat_execution(data, user_id)
+                _prepare_chat_execution(data, user_id, user_role)
             )
             if lock is None and session_id is not None:
                 lock = _get_session_lock(session_id)
@@ -230,7 +237,10 @@ async def chat_stream(
                 graph_input["outbox_notices"] = []
 
             yield encode_sse({"type": "status", "message": "正在处理..."})
-            has_text = False
+            # 跨分片检查完整句子，含操作结果的文本等待服务端核验后再显示。
+            pending_text = ""
+            hold_response = False
+            emitted = ""
             final_state = None
             async for event in target_graph.astream_events(
                 graph_input,
@@ -241,10 +251,18 @@ async def chat_stream(
                 if event["event"] == "on_chat_model_stream":
                     chunk = event["data"]["chunk"]
                     text = chunk.content
-                    if isinstance(text, str) and text:
-                        has_text = True
-                        yield encode_sse({"type": "token", "content": text})
+                    if isinstance(text, str) and text and not hold_response:
+                        pending_text += text
+                        while match := re.search(r"[。！？!?]", pending_text):
+                            part = pending_text[:match.end()]
+                            pending_text = pending_text[match.end():]
+                            if risky_sentence(part):
+                                hold_response = True
+                                break
+                            emitted += part
+                            yield encode_sse({"type": "token", "content": part})
                 elif event["event"] == "on_tool_start":
+                    pending_text = ""
                     label = TOOLS_LABELS.get(event["name"], event["name"])
                     yield encode_sse(
                         {
@@ -277,12 +295,14 @@ async def chat_stream(
                 elif event["event"] == "on_chain_end" and not event.get("parent_ids"):
                     final_state = event["data"]["output"]
 
-            if not has_text:
-                raise BusinessException(code=502, message="AI未返回有效回答")
             if not isinstance(final_state, dict):
                 raise BusinessException(code=502, message="未取得完整的图运行结果")
 
             result_data = build_chat_result(final_state)
+            if result_data["content"].startswith(emitted):
+                tail = result_data["content"][len(emitted):]
+                if tail:
+                    yield encode_sse({"type": "token", "content": tail})
             collector.finalize_from_state(final_state, result_data)
             done_payload = {
                 "type": "done",
@@ -292,7 +312,12 @@ async def chat_stream(
                 "toolSteps": result_data["toolSteps"],
                 "reservationDraft": result_data["reservationDraft"],
                 "cancellationDraft": result_data["cancellationDraft"],
+                "coordinationDraft": result_data.get("coordinationDraft"),
                 "recommendations": result_data.get("recommendations", []),
+                "charts": result_data.get("charts", []),
+                "recommendationsUpdated": result_data["recommendationsUpdated"],
+                "planning": result_data["planning"],
+                "requiresMemoryClearConfirmation": result_data["requiresMemoryClearConfirmation"],
             }
             if session_id is not None:
                 message_id = _save_assistant_message(session_id, result_data)

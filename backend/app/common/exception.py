@@ -5,16 +5,17 @@ from app.common.response import Response
 
 
 class BusinessException(Exception):
-    def __init__(self, message: str, code: int = 500):
+    def __init__(self, message: str, code: int = 500, *, data: dict | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.data = data
 
 
 async def business_exception_handler(request: Request, exc: BusinessException):
     return JSONResponse(
         status_code=200,
-        content=Response.error(code=exc.code, message=exc.message).model_dump(),
+        content=Response.error(code=exc.code, message=exc.message, data=exc.data).model_dump(),
     )
 
 

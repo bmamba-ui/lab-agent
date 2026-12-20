@@ -22,6 +22,7 @@ const reserveForm = reactive({
   date: '',
   start_time: '09:00',
   end_time: '11:00',
+  min_capacity: null,
   remark: ''
 })
 
@@ -52,6 +53,7 @@ async function submitReservation() {
     date: reserveForm.date,
     start_time: reserveForm.start_time,
     end_time: reserveForm.end_time,
+    min_capacity: reserveForm.min_capacity ?? null,
     remark: reserveForm.remark.trim()
   }
   submitting.value = true
@@ -70,6 +72,7 @@ function resetReserveForm() {
   reserveForm.date = ''
   reserveForm.start_time = '09:00'
   reserveForm.end_time = '11:00'
+  reserveForm.min_capacity = null
   reserveForm.remark = ''
 }
 function getImageUrl(path) {
@@ -277,6 +280,10 @@ onMounted(async () => {
           placeholder="请选择结束时间"
           style="width: 100%"
         />
+      </el-form-item>
+
+      <el-form-item label="使用人数">
+        <el-input-number v-model="reserveForm.min_capacity" :min="1" :precision="0" placeholder="选填" />
       </el-form-item>
 
       <el-form-item label="备注">

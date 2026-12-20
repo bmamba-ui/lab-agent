@@ -1,7 +1,11 @@
 from app.models.user import User
 from app.models.lab import Lab
 from app.models.equipment import Equipment
-from app.models.reservation import Reservation, ReservationIdempotency
+from app.models.reservation import (
+    CoordinationRequest,
+    Reservation,
+    ReservationIdempotency,
+)
 from app.models.ai_session import (
     AiSession,
     AiMessage,
@@ -10,6 +14,12 @@ from app.models.ai_session import (
 )
 from app.models.ai_trace import AiTrace
 from app.models.ai_memory import AiUserMemory
+from app.models.proactive_task import (
+    AgentWatchTask,
+    ProactiveEventLog,
+    UserNotification,
+)
+from app.services.proactive_service import run_proactive_scheduler_loop
 from app.database import Base, engine
 from app.api.auth import router as auth_router
 from app.api.user import router as user_router
@@ -58,21 +68,25 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(warmup_kb)
     except Exception as exc:
         print(f"[WARN] 知识库预热失败: {exc}")
-    # 3. 开启过期待审核预约扫描任务与 Outbox 后台定时补偿任务
+    # 3. 开启过期待审核预约扫描任务、Outbox 补偿任务与主动式 Agent 后台调度器
     task = asyncio.create_task(run_expire_scan())
     outbox_task = asyncio.create_task(run_outbox_sync_loop())
+    proactive_task = asyncio.create_task(run_proactive_scheduler_loop())
     try:
         yield
     finally:
         # 后端关闭：通知后台任务停止
         task.cancel()
         outbox_task.cancel()
+        proactive_task.cancel()
 
         # 等待任务退出，正常处理它被取消时产生的异常
         with suppress(asyncio.CancelledError):
             await task
         with suppress(asyncio.CancelledError):
             await outbox_task
+        with suppress(asyncio.CancelledError):
+            await proactive_task
         await close_checkpointer()
 
 

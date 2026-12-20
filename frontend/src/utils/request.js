@@ -18,7 +18,10 @@ service.interceptors.response.use(
   (res) => {
     const data = res.data
     if (data?.code !== 200) {
-      return Promise.reject(new Error(data?.message || '请求失败'))
+      const error = new Error(data?.message || '请求失败')
+      error.code = data?.code
+      error.data = data?.data
+      return Promise.reject(error)
     }
     return data
   },

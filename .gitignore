@@ -27,6 +27,7 @@ backend/uploads/*
 *.log
 
 # 评测原始大 JSON 忽略，保留轻量 Markdown 对比报告
+backend/eval/results/**/*.json
 backend/eval/results/*.json
 
 # IDE 与系统文件

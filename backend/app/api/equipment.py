@@ -9,6 +9,7 @@ from app.dependencies.auth import get_current_admin, get_current_user
 from app.models.equipment import Equipment
 from app.models.lab import Lab
 from app.models.user import User
+from app.services.proactive_service import dispatch_business_event_isolated
 from app.services.reservation_service import has_future_active_equipment_reservations
 from app.schemas.equipment import (
     EquipmentCreateRequest,
@@ -127,6 +128,17 @@ def update_equipment(
     equipment.lab = lab
     commit_equipment(db, lab_id, name, equipment_id)
     db.refresh(equipment)
+    if equipment.status != 1 or equipment.quantity < 1:
+        dispatch_business_event_isolated(
+            "equipment_disrupted",
+            {
+                "equipment_id": equipment.id,
+                "lab_id": equipment.lab_id,
+                "equipment_name": equipment.name,
+                "status": equipment.status,
+                "quantity": equipment.quantity,
+            },
+        )
     return Response.success(
         message="修改设备成功", data=EquipmentResponse.model_validate(equipment)
     )

@@ -7,6 +7,7 @@ from app.config import settings, BASE_DIR
 from pymilvus import MilvusClient, DataType
 
 from sentence_transformers import SentenceTransformer, CrossEncoder
+from torch.nn import Sigmoid
 
 from app.common.exception import BusinessException
 
@@ -24,6 +25,12 @@ def get_milvus_client():
 
 # 定义集合名称常量
 KB_COLLECTION = "lab_kb"
+RAG_RECALL_K = 10
+RAG_MIN_DENSE_SCORE = 0.35
+RAG_RRF_K = 60
+RAG_TOP_K = 3
+RAG_CANDIDATE_K = 5
+RAG_MIN_RERANK_SCORE = 0.05
 
 
 def ensure_kb_collection():
@@ -253,7 +260,10 @@ def rebuild_all_kb() -> dict:
     return {"files": len(md_files), "chunks": len(all_records)}
 
 
-# limit=3 默认最多取 3 条。最多 3 条，不代表一定有 3 条，目前只有一条资料时，最多返回一条。
+def embed_query(question: str):
+    return embeded_text("为这个句子生成表示以用于检索相关文章：" + question.strip())
+
+
 def search_kb(question: str, limit: int = 3):
     question = question.strip()
     if not question:
@@ -262,8 +272,7 @@ def search_kb(question: str, limit: int = 3):
     # 确保集合已加载，可以执行检索
     ensure_kb_loaded()
     # 为检索问题添加 BGE 推荐的提示，再生成向量
-    query_text = "为这个句子生成表示以用于检索相关文章：" + question
-    query_vector = embeded_text(query_text)
+    query_vector = embed_query(question)
 
     # 在资料的向量字段中寻找相近内容
     results = client.search(
@@ -396,8 +405,8 @@ def search_bm25(question: str, limit: int = 10) -> list[dict]:
 def search_kb_hybrid(
     question: str,
     limit: int = 3,
-    min_dense_score: float = 0.35,
-    rrf_k: int = 60,
+    min_dense_score: float = RAG_MIN_DENSE_SCORE,
+    rrf_k: int = RAG_RRF_K,
 ) -> list[dict]:
     """混合检索：Milvus 稠密向量 + BM25 稀疏关键词 -> RRF 融合 + 低相关过滤。"""
     question = question.strip()
@@ -405,9 +414,18 @@ def search_kb_hybrid(
         return []
 
     # 1. 两路分别召回 Top-10 候选
-    dense_hits = search_kb(question, limit=10)
-    bm25_hits = search_bm25(question, limit=10)
+    dense_hits = search_kb(question, limit=RAG_RECALL_K)
+    bm25_hits = search_bm25(question, limit=RAG_RECALL_K)
+    return fuse_kb_hits(dense_hits, bm25_hits, limit, min_dense_score, rrf_k)
 
+
+def fuse_kb_hits(
+    dense_hits: list[dict],
+    bm25_hits: list[dict],
+    limit: int,
+    min_dense_score: float = RAG_MIN_DENSE_SCORE,
+    rrf_k: int = RAG_RRF_K,
+) -> list[dict]:
     # 2. 用 RRF（倒数排名融合）合并两路结果
     merged: dict[str, dict] = {}
     for rank, doc in enumerate(dense_hits, start=1):
@@ -448,31 +466,40 @@ def search_kb_hybrid(
 
 def search_kb_rerank(
     question: str,
-    limit: int = 3,
-    candidate_k: int = 8,
-    min_rerank_score: float = 0.05,
+    limit: int = RAG_TOP_K,
+    candidate_k: int = RAG_CANDIDATE_K,
+    min_rerank_score: float = RAG_MIN_RERANK_SCORE,
 ) -> list[dict]:
     """完整三段式检索：Dense+BM25 -> RRF 取前 candidate_k -> Cross-Encoder 精排 -> 阈值过滤。"""
     candidates = search_kb_hybrid(question, limit=candidate_k)
+    return rerank_candidates(question, candidates, limit, min_rerank_score)
+
+
+def rerank_candidates(
+    question: str,
+    candidates: list[dict],
+    limit: int = RAG_TOP_K,
+    min_rerank_score: float = RAG_MIN_RERANK_SCORE,
+) -> list[dict]:
     if not candidates:
         return []
 
     reranker = get_reranker_model()
     # 把 (问题, 候选切片正文) 拼成文本对，喂给 Cross-Encoder 做逐字交互打分
     pairs = [(question, doc["text"]) for doc in candidates]
-    raw_scores = reranker.predict(pairs)
+    # predict 的 activation_fn 会覆盖默认激活。显式指定一次，避免重复压缩到 [0.5, 0.731]。
+    scores = reranker.predict(pairs, activation_fn=Sigmoid())
 
     reranked = []
-    for doc, raw in zip(candidates, raw_scores):
-        # 用 Sigmoid 将原始 logit 映射到 0~1，方便设阈值和展示
-        prob = 1.0 / (1.0 + math.exp(-float(raw)))
-        if prob < min_rerank_score:
+    for doc, score in zip(candidates, scores, strict=True):
+        score = float(score)
+        if not math.isfinite(score) or score < min_rerank_score:
             continue
         reranked.append(
             {
                 **doc,
-                "rerank_score": round(prob, 4),
-                "score": round(prob, 4),
+                "rerank_score": round(score, 4),
+                "score": round(score, 4),
             }
         )
 

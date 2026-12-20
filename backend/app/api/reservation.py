@@ -1,4 +1,9 @@
-from app.schemas.reservation import ReservationCreateRequest, ReservationReviewRequest
+from app.schemas.reservation import (
+    CoordinationCreateRequest,
+    CoordinationHandleRequest,
+    ReservationCreateRequest,
+    ReservationReviewRequest,
+)
 from fastapi import APIRouter, Depends, Query, Header
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
@@ -7,9 +12,18 @@ from app.common.response import Response
 from app.models.user import User
 from app.models.lab import Lab
 from app.models.equipment import Equipment
-from app.models.reservation import Reservation, ReservationIdempotency
+from app.models.reservation import (
+    CoordinationRequest,
+    Reservation,
+    ReservationIdempotency,
+)
 from app.database import get_db, SessionLocal
 from app.dependencies.auth import get_current_user, get_current_admin
+from app.services.proactive_service import dispatch_business_event_isolated
+from app.services.reservation_lifecycle import (
+    COORDINATION_TYPE_NAMES,
+    serialize_coordination,
+)
 from app.services.reservation_service import validate_reservation_rules
 from app.utils.time_utils import now_china
 from sqlalchemy import or_, and_
@@ -57,6 +71,8 @@ def create_reservation(
         start_time_str=data.start_time,
         end_time_str=data.end_time,
         remark=data.remark,
+        min_capacity=data.min_capacity,
+        user_id=current_user.id,
         for_update=True,
     )
     reservation = Reservation(
@@ -118,11 +134,34 @@ def get_my_reservation(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
     status: int | None = Query(None, ge=0, le=3),
+    reservation_id: int | None = Query(None, ge=1),
+    date_from: str | None = Query(None, max_length=10),
+    date_to: str | None = Query(None, max_length=10),
+    keyword: str | None = Query(None, max_length=100),
 ):
     query = db.query(Reservation).filter(Reservation.user_id == current_user.id)
     # 不传状态时查询全部；0 是“待审核”，也需要参与筛选。
     if status is not None:
         query = query.filter(Reservation.status == status)
+    if reservation_id is not None:
+        query = query.filter(Reservation.id == reservation_id)
+    if date_from:
+        query = query.filter(Reservation.date >= date_from.strip())
+    if date_to:
+        query = query.filter(Reservation.date <= date_to.strip())
+    kw = (keyword or "").strip()
+    if kw:
+        query = (
+            query.join(Reservation.lab)
+            .outerjoin(Reservation.equipment)
+            .filter(
+                or_(
+                    Lab.name.ilike(f"%{kw}%"),
+                    Equipment.name.ilike(f"%{kw}%"),
+                    Reservation.remark.ilike(f"%{kw}%"),
+                )
+            )
+        )
     total = query.count()
 
     reservations = (
@@ -138,9 +177,17 @@ def get_my_reservation(
         records.append(
             {
                 "id": reservation.id,
+                "lab_id": reservation.lab_id,
                 "lab_name": reservation.lab.name,
+                "lab_status": reservation.lab.status,
+                "equipment_id": reservation.equipment_id,
                 "equipment_name": (
                     reservation.equipment.name
+                    if reservation.equipment is not None
+                    else None
+                ),
+                "equipment_status": (
+                    reservation.equipment.status
                     if reservation.equipment is not None
                     else None
                 ),
@@ -149,6 +196,13 @@ def get_my_reservation(
                 "end_time": reservation.end_time,
                 "remark": reservation.remark,
                 "status": reservation.status,
+                "review_remark": reservation.review_remark,
+                "reviewed_at": (
+                    reservation.reviewed_at.isoformat(timespec="seconds")
+                    if reservation.reviewed_at
+                    else None
+                ),
+                "rescheduled_from_id": reservation.rescheduled_from_id,
             }
         )
     return Response.success(data={"list": records, "total": total})
@@ -196,7 +250,16 @@ def cancel_reservation(
     if updated != 1:
         db.rollback()
         raise BusinessException(code=400, message="预约状态已变化，请刷新后重试")
+    released_payload = {
+        "reservation_id": reservation.id,
+        "lab_id": reservation.lab_id,
+        "equipment_id": reservation.equipment_id,
+        "date": reservation.date,
+        "start_time": reservation.start_time,
+        "end_time": reservation.end_time,
+    }
     db.commit()
+    dispatch_business_event_isolated("reservation_released", released_payload)
 
     return Response.success(message="预约已取消")
 
@@ -341,18 +404,183 @@ def review_reservation(
                 )
 
     # 带上旧状态进行更新。用户先取消后，这次审核就不能再把它改成“通过”。
+    clean_review_remark = (data.review_remark or "").strip() or None
     updated = (
         db.query(Reservation)
         .filter(Reservation.id == reservation_id, Reservation.status == 0)
-        .update({Reservation.status: data.status}, synchronize_session=False)
+        .update(
+            {
+                Reservation.status: data.status,
+                Reservation.review_remark: clean_review_remark,
+                Reservation.reviewed_at: now_china(),
+            },
+            synchronize_session=False,
+        )
     )
     if updated != 1:
         db.rollback()
         raise BusinessException(code=400, message="预约状态已变化，请刷新后重试")
+    review_payload = {
+        "reservation_id": reservation.id,
+        "user_id": reservation.user_id,
+        "status": data.status,
+        "review_remark": clean_review_remark,
+        "lab_id": reservation.lab_id,
+        "equipment_id": reservation.equipment_id,
+        "date": reservation.date,
+        "start_time": reservation.start_time,
+        "end_time": reservation.end_time,
+    }
     db.commit()
+    dispatch_business_event_isolated("reservation_reviewed", review_payload)
     return Response.success(
         message="预约已通过" if data.status == 1 else "预约已拒绝",
-        data={"id": reservation_id, "status": data.status},
+        data={
+            "id": reservation_id,
+            "status": data.status,
+            "review_remark": clean_review_remark,
+        },
+    )
+
+
+@router.post("/coordination")
+def create_coordination_request(
+    data: CoordinationCreateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """用户提交资源协调或特殊使用权限申请（需管理员审核，绝不绕过审批权限）。"""
+    if data.reservation_id is not None:
+        owned = (
+            db.query(Reservation.id)
+            .filter(
+                Reservation.id == data.reservation_id,
+                Reservation.user_id == current_user.id,
+            )
+            .first()
+        )
+        if owned is None:
+            raise BusinessException(code=404, message="关联预约不存在或不属于当前用户")
+
+    req = CoordinationRequest(
+        user_id=current_user.id,
+        reservation_id=data.reservation_id,
+        request_type=data.request_type,
+        title=(data.title or "").strip() or COORDINATION_TYPE_NAMES[data.request_type],
+        reason=data.reason.strip(),
+        desired_change=(data.desired_change or "").strip() or None,
+        status=0,
+    )
+    db.add(req)
+    db.commit()
+    db.refresh(req)
+    req = (
+        db.query(CoordinationRequest)
+        .options(
+            joinedload(CoordinationRequest.reservation).joinedload(Reservation.lab),
+            joinedload(CoordinationRequest.reservation).joinedload(Reservation.equipment),
+        )
+        .filter(CoordinationRequest.id == req.id)
+        .first()
+    )
+    return Response.success(
+        message="资源协调申请已提交，请等待管理员处理",
+        data=serialize_coordination(req),
+    )
+
+
+@router.get("/coordination/my")
+def get_my_coordination_requests(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=50),
+):
+    query = db.query(CoordinationRequest).filter(
+        CoordinationRequest.user_id == current_user.id
+    )
+    total = query.count()
+    rows = (
+        query.options(
+            joinedload(CoordinationRequest.reservation).joinedload(Reservation.lab),
+            joinedload(CoordinationRequest.reservation).joinedload(Reservation.equipment),
+        )
+        .order_by(CoordinationRequest.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return Response.success(
+        data={"list": [serialize_coordination(r) for r in rows], "total": total}
+    )
+
+
+@router.get("/coordination/list")
+def get_coordination_list(
+    current_user: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    status: int | None = Query(None, ge=0, le=3),
+):
+    """管理员查看所有资源协调申请。"""
+    query = db.query(CoordinationRequest)
+    if status is not None:
+        query = query.filter(CoordinationRequest.status == status)
+    total = query.count()
+    rows = (
+        query.options(
+            joinedload(CoordinationRequest.user),
+            joinedload(CoordinationRequest.reservation).joinedload(Reservation.lab),
+            joinedload(CoordinationRequest.reservation).joinedload(Reservation.equipment),
+        )
+        .order_by(CoordinationRequest.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    records = []
+    for r in rows:
+        item = serialize_coordination(r)
+        item["username"] = r.user.username if r.user else ""
+        item["user_name"] = r.user.name if r.user else ""
+        records.append(item)
+    return Response.success(data={"list": records, "total": total})
+
+
+@router.put("/coordination/{request_id}/handle")
+def handle_coordination_request(
+    request_id: int,
+    data: CoordinationHandleRequest,
+    current_user: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """管理员处理资源协调申请（同意或拒绝并填写回复）。"""
+    req = db.query(CoordinationRequest).filter(CoordinationRequest.id == request_id).first()
+    if req is None:
+        raise BusinessException(code=404, message="协调申请不存在")
+    if req.status != 0:
+        raise BusinessException(code=400, message="该协调申请已处理，请刷新列表")
+
+    reply_text = (data.admin_reply or "").strip() or None
+    updated = (
+        db.query(CoordinationRequest)
+        .filter(CoordinationRequest.id == request_id, CoordinationRequest.status == 0)
+        .update(
+            {
+                CoordinationRequest.status: data.status,
+                CoordinationRequest.admin_reply: reply_text,
+            },
+            synchronize_session=False,
+        )
+    )
+    if updated != 1:
+        db.rollback()
+        raise BusinessException(code=400, message="协调申请状态已变化，请刷新后重试")
+    db.commit()
+    return Response.success(
+        message="协调申请已同意" if data.status == 1 else "协调申请已拒绝",
+        data={"id": request_id, "status": data.status, "admin_reply": reply_text},
     )
 
 

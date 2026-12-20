@@ -68,6 +68,16 @@ class AiMessage(Base):
         nullable=True,
         comment="待确认取消草稿 JSON",
     )
+    coordination_draft_json: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="待确认资源协调/特殊权限申请草稿 JSON",
+    )
+    charts_json: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="结构化数据分析图表 JSON",
+    )
     recommendations_json: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
@@ -143,6 +153,16 @@ def ensure_ai_schema_columns(bind_engine) -> None:
                 conn.execute(
                     text("ALTER TABLE ai_messages ADD COLUMN recommendations_json TEXT NULL")
                 )
+        if "coordination_draft_json" not in cols:
+            with bind_engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE ai_messages ADD COLUMN coordination_draft_json TEXT NULL")
+                )
+        if "charts_json" not in cols:
+            with bind_engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE ai_messages ADD COLUMN charts_json TEXT NULL")
+                )
         # 清理历史遗留的同会话多条 pending 草稿：每个会话只保留最新一条 pending，其余置为 superseded
         with bind_engine.begin() as conn:
             dup_sessions = conn.execute(
@@ -171,4 +191,19 @@ def ensure_ai_schema_columns(bind_engine) -> None:
                     text(
                         "ALTER TABLE ai_checkpoint_outbox ADD COLUMN state_patch_json TEXT NULL"
                     )
+                )
+    if inspector.has_table("reservations"):
+        res_cols = {col["name"] for col in inspector.get_columns("reservations")}
+        with bind_engine.begin() as conn:
+            if "review_remark" not in res_cols:
+                conn.execute(
+                    text("ALTER TABLE reservations ADD COLUMN review_remark VARCHAR(500) NULL")
+                )
+            if "reviewed_at" not in res_cols:
+                conn.execute(
+                    text("ALTER TABLE reservations ADD COLUMN reviewed_at DATETIME NULL")
+                )
+            if "rescheduled_from_id" not in res_cols:
+                conn.execute(
+                    text("ALTER TABLE reservations ADD COLUMN rescheduled_from_id INTEGER NULL")
                 )

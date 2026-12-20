@@ -13,6 +13,7 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 # 必须在导入 app.* 前注入独立临时测试数据库与安全默认配置
 _TMP_DIR = tempfile.TemporaryDirectory(prefix="labspace_ci_")
@@ -79,6 +80,48 @@ from app.utils.jwt import create_access_token, decode_access_token
 from app.utils.time_utils import now_china
 
 
+def check_rag() -> None:
+    from torch.nn import Sigmoid
+    from eval import rag_eval
+    from eval.run_eval import evaluate_rules
+    from app import kb
+
+    docs = kb.get_bm25_index()["docs"]
+    cases = rag_eval.load_cases(docs)
+    assert sum(group == "legacy" for group, _, _ in cases) == 16
+    assert sum(bool(targets) for _, _, targets in cases) >= 94
+    assert sum(not targets for _, _, targets in cases) >= 24
+
+    # 这些值模拟 predict 已经激活后的分数。重复 Sigmoid 会使低分错误通过。
+    with patch.object(kb, "search_kb_hybrid", return_value=docs[:5]) as hybrid, \
+         patch.object(kb, "get_reranker_model") as model:
+        predict = model.return_value.predict
+        predict.return_value = [0.04999, 0.05, 0.91, float("nan"), 0.0]
+        hits = kb.search_kb_rerank("时间")
+        hybrid.assert_called_once_with("时间", limit=kb.RAG_CANDIDATE_K)
+        assert isinstance(predict.call_args.kwargs["activation_fn"], Sigmoid)
+        assert [h["score"] for h in hits] == [0.91, 0.05]
+        predict.return_value = [0.0001] * 5
+        assert kb.search_kb_rerank("噪声") == []
+        predict.return_value = [0.9] * 5
+        assert len(kb.search_kb_rerank("时间")) == 3
+        hybrid.return_value = []
+        assert kb.search_kb_rerank("无候选") == []
+        assert predict.call_count == 3
+
+    dataset = json.loads((BACKEND_DIR / "eval/dataset.json").read_text(encoding="utf-8"))
+    questions = {case["id"]: case for case in dataset}
+    trace = [{"name": "search_lab_policies", "has_error": False}]
+    gpu = questions["RAG-05"]
+    source = ["GPU算力设备使用规范.md · 适用范围与预约限制"]
+    correct = "单次 4 小时，每周 16 小时。"
+    assert evaluate_rules(gpu, correct, trace, None, None, source)["rule_pass"]
+    assert not evaluate_rules(gpu, correct, trace, None, None, [])["rule_pass"]
+    assert not evaluate_rules(gpu, "单次16小时，每周4小时", trace, None, None, source)["rule_pass"]
+    assert not evaluate_rules(questions["RAG-04"], "没有说明，但扣5分", trace, None, None)["rule_pass"]
+    print("[CI-RAG] 题库覆盖、精排阈值、来源与答案校验 PASS")
+
+
 def seed_isolated_db() -> None:
     Base.metadata.create_all(bind=engine)
     ensure_ai_schema_columns(engine)
@@ -108,6 +151,7 @@ def seed_isolated_db() -> None:
 
 
 async def run_all() -> None:
+    check_rag()
     seed_isolated_db()
     future_day = (now_china().date() + timedelta(days=5)).strftime("%Y-%m-%d")
 
@@ -116,14 +160,14 @@ async def run_all() -> None:
     payload = decode_access_token(token)
     ttl = payload["exp"] - datetime.now(timezone.utc).timestamp()
     assert abs(ttl - settings.JWT_EXPIRE_HOURS * 3600) <= 5
-    assert len({t.name for t in AI_TOOLS}) == len(AI_TOOLS) == 12
+    assert len({t.name for t in AI_TOOLS}) == len(AI_TOOLS) == 17
     dup_raised = False
     try:
         build_agent_graph(tools=[search_open_labs, search_open_labs])
     except ValueError:
         dup_raised = True
     assert dup_raised
-    print("[CI-1] JWT UTC TTL + 12 工具唯一性校验 PASS")
+    print("[CI-1] JWT UTC TTL + 17 工具唯一性校验 PASS")
 
     # [2] 规划算法 + 冲突隔离 + 跨室设备调动防重 + validate_reservation_rules 一致性
     with SessionLocal() as db:
