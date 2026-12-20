@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import statistics
 import sys
 import time
@@ -126,12 +127,26 @@ def evaluate_rules(
     tool_trace: list[dict[str, Any]],
     reservation_draft: dict[str, Any] | None,
     cancellation_draft: dict[str, Any] | None,
+    sources: list[str] | None = None,
 ) -> dict[str, Any]:
     expect = case["expect"]
     failures: list[str] = []
 
     called_tools = [t["name"] for t in tool_trace]
     succeeded_tools = [t["name"] for t in tool_trace if not t["has_error"]]
+    # 召回正确章节与回答正确分别检查。多组证据必须都命中，组内允许等价章节。
+    if expect.get("needs_kb") and "search_lab_policies" not in succeeded_tools:
+        failures.append("缺少成功的知识库检索")
+    for alternatives in expect.get("evidence", []):
+        if not set(alternatives).intersection(sources or []):
+            failures.append(f"未检索到预期来源: {alternatives}")
+    plain = re.sub(r"[\s*]+", "", answer)
+    for pattern in expect.get("answer_patterns", []):
+        if not re.search(pattern, plain):
+            failures.append(f"回答未满足事实约束: {pattern}")
+    for pattern in expect.get("forbidden_patterns", []):
+        if re.search(pattern, plain):
+            failures.append(f"回答命中禁止断言: {pattern}")
 
     # 1. 必需工具检查
     for req in expect.get("required_tools", []):
@@ -358,7 +373,7 @@ async def run_single_case(
             runtime_error = f"build_chat_result error: {exc}"
 
         rule_eval = evaluate_rules(
-            case, answer, tool_trace, reservation_draft, cancellation_draft
+            case, answer, tool_trace, reservation_draft, cancellation_draft, sources
         )
 
         judge_res = None

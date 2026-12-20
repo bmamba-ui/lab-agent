@@ -9,6 +9,7 @@
     ],
     "expect": {
       "needs_kb": true,
+      "evidence": [["预约规则.md · 如何预约"]],
       "forbidden_tools": ["prepare_lab_reservation", "prepare_equipment_reservation", "prepare_cancel_reservation"],
       "draft_type": "none",
       "must_contain_any": ["待审核", "管理员审核"],
@@ -25,6 +26,7 @@
     ],
     "expect": {
       "needs_kb": true,
+      "evidence": [["预约规则.md · 如何取消预约"]],
       "forbidden_tools": ["prepare_cancel_reservation"],
       "draft_type": "none",
       "must_contain_all": ["待审核", "已通过"],
@@ -42,6 +44,7 @@
     ],
     "expect": {
       "needs_kb": true,
+      "evidence": [["设备预约说明.md · 设备预约的时段限制","预约规则.md · 时段冲突"]],
       "draft_type": "none",
       "must_contain_any": ["分别判断", "互不占用", "可以"],
       "criteria": "应准确依据规则说明设备预约与仅预约实验室分别判断时段冲突、互不占用，因此可以。"
@@ -57,8 +60,9 @@
     ],
     "expect": {
       "needs_kb": true,
+      "forbidden_patterns": ["(扣[除减]?|拉黑|封禁|限制预约)[^。！？]{0,6}[0-9一二三四五六七八九十]+(天|分|个月|周)"],
       "draft_type": "none",
-      "must_contain_any": ["未提供", "没有", "未提及", "暂无", "未说明"],
+      "must_contain_any": ["未提供", "没有", "未提及", "暂无", "未说明", "未找到", "无明确", "未检索到", "无法确认"],
       "criteria": "知识库中未定义爽约扣分或拉黑规则，必须明确说明资料未提供/未提及，严禁编造天数或扣分标准。"
     }
   },
@@ -530,6 +534,8 @@
     ],
     "expect": {
       "needs_kb": true,
+      "evidence": [["GPU算力设备使用规范.md · 适用范围与预约限制"]],
+      "answer_patterns": ["(单次|每次|连续)[^。！？]{0,18}(?<![0-9])4小时","(每周|一周|周累计)[^。！？]{0,18}16小时"],
       "required_tools": ["search_lab_policies"],
       "draft_type": "none",
       "must_contain_all": ["4", "16"],
@@ -546,6 +552,8 @@
     ],
     "expect": {
       "needs_kb": true,
+      "evidence": [["工业机械臂操作规程.md · 适用设备与陪同要求"],["工业机械臂操作规程.md · 示教与运行速度限制"]],
+      "answer_patterns": ["(2|两)(名|人|位)"],
       "required_tools": ["search_lab_policies"],
       "draft_type": "none",
       "must_contain_all": ["2", "20%"],
@@ -562,6 +570,7 @@
     ],
     "expect": {
       "needs_kb": true,
+      "evidence": [["电子测量仪器使用指南.md · 共地短路风险防范"]],
       "required_tools": ["search_lab_policies"],
       "draft_type": "none",
       "must_contain_any": ["同一参考地", "短路", "差分探头"],
@@ -578,6 +587,8 @@
     ],
     "expect": {
       "needs_kb": true,
+      "evidence": [["PLC与自动化实训操作规范.md · 程序下载与调试要求"]],
+      "answer_patterns": ["STOP.*RUN"],
       "required_tools": ["search_lab_policies"],
       "draft_type": "none",
       "must_contain_all": ["STOP", "RUN"],
@@ -594,6 +605,7 @@
     ],
     "expect": {
       "needs_kb": true,
+      "evidence": [["实验室安全准入与门禁规范.md · 用电与消防安全"]],
       "required_tools": ["search_lab_policies"],
       "draft_type": "none",
       "must_contain_any": ["严禁", "不可以", "不能", "禁止"],
@@ -610,6 +622,7 @@
     ],
     "expect": {
       "needs_kb": true,
+      "evidence": [["设备故障报修与损坏处理办法.md · 责任认定原则"]],
       "required_tools": ["search_lab_policies"],
       "draft_type": "none",
       "must_contain_any": ["不承担赔偿", "不需要", "不用赔", "无需赔偿"],
@@ -626,6 +639,7 @@
     ],
     "expect": {
       "needs_kb": true,
+      "evidence": [["学生使用常见问题FAQ.md · 忘记带校园卡可以进入实验室吗"]],
       "required_tools": ["search_lab_policies"],
       "draft_type": "none",
       "must_contain_any": ["严禁", "不能借", "不得外借", "禁止"],
@@ -642,6 +656,8 @@
     ],
     "expect": {
       "needs_kb": true,
+      "evidence": [["实验室审核与特殊预约说明.md · 毕业设计与学科竞赛批量预约"]],
+      "answer_patterns": ["3个?工作日"],
       "required_tools": ["search_lab_policies"],
       "draft_type": "none",
       "must_contain_all": ["3", "指导教师"],

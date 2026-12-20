@@ -246,8 +246,21 @@ async def main():
         )
 
         # ------------------------------------------------------------
-        # [7] 文本直选推荐方案：从 ChatState.recommendations 直接选方案 1
+        # [7] 旧推荐随确认结束。重新规划后可用文本选择新方案 1
         # ------------------------------------------------------------
+        assert not st6.values.get("recommendations")
+        first_call = next(m.tool_calls[0] for m in r1["messages"]
+                          if isinstance(m, AIMessage) and m.tool_calls)
+        scripted_responses.extend([
+            AIMessage(content="", tool_calls=[{**first_call, "id": "call_plan_again"}]),
+            AIMessage(content="已重新规划。"),
+        ])
+        fresh = await p_graph.ainvoke(
+            {"messages": [{"role": "user", "content": "重新找下午两小时的 RTX4090"}], "user_id": 1},
+            config=cfg,
+        )
+        recs = fresh["recommendations"]
+        assert recs
         scripted_responses.extend(
             [
                 AIMessage(

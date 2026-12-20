@@ -1,269 +1,190 @@
+"""对同一批候选做四组检索对照。默认使用 Milvus，--backend local 只在内存中计算余弦。"""
+import argparse
+import json
 import sys
 from pathlib import Path
 
-BACKEND_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(BACKEND_DIR))
-import time
-from app.kb import search_kb, warmup_kb, search_kb_hybrid, search_kb_rerank
+EVAL_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(EVAL_DIR.parent))
 
-# 16 道检索专项评测题：(用户问题, 期望命中的文件名, 期望命中的章节名)
-RAG_CASES = [
-    # --- A. 精确术语 / 型号 / 参数 / 命令型 ---
-    ("nvidia-smi 报错掉卡怎么处理？", "GPU算力设备使用规范.md", "运行状态与异常处理"),
-    (
-        "RTX4090 单次最长可以预约几小时？",
-        "GPU算力设备使用规范.md",
-        "适用范围与预约限制",
-    ),
-    (
-        "/tmp 里的缓存文件什么时候会自动清理？",
-        "GPU算力设备使用规范.md",
-        "数据存储与自动清理机制",
-    ),
-    (
-        "机械臂 T1 模式首次调试的速度倍率上限是多少？",
-        "工业机械臂操作规程.md",
-        "示教与运行速度限制",
-    ),
-    (
-        "按下 E-Stop 后能不能自己复位继续跑？",
-        "工业机械臂操作规程.md",
-        "紧急情况与收尾归位",
-    ),
-    (
-        "示波器探头 1X 和 10X 档位平时优先选哪个？",
-        "电子测量仪器使用指南.md",
-        "示波器操作规范",
-    ),
-    (
-        "双通道测量时为什么接地夹连到 PE 线会短路？",
-        "电子测量仪器使用指南.md",
-        "共地短路风险防范",
-    ),
-    (
-        "信号发生器接单片机初始幅值建议控制在多少 Vpp 以下？",
-        "电子测量仪器使用指南.md",
-        "信号发生器操作规范",
-    ),
-    (
-        "示波器校准端自带的 1kHz 方波是干嘛的？",
-        "电子测量仪器使用指南.md",
-        "校准与归位收纳",
-    ),
-    (
-        "PLC 接线时 NPN 和 PNP 传感器需要注意什么？",
-        "PLC与自动化实训操作规范.md",
-        "适用范围与接线准备",
-    ),
-    (
-        "向 PLC 下载程序时开关应该拨到 STOP 还是 RUN？",
-        "PLC与自动化实训操作规范.md",
-        "程序下载与调试要求",
-    ),
-    # --- B. 口语 / 场景语义型 ---
-    ("实验台旁边可以放一杯奶茶吗？", "实验室安全准入与门禁规范.md", "用电与消防安全"),
-    (
-        "忘记带实体校园卡了怎么进实验室？",
-        "学生使用常见问题FAQ.md",
-        "忘记带校园卡可以进入实验室吗",
-    ),
-    ("设备正常用着坏了需要我赔钱吗？", "设备故障报修与损坏处理办法.md", "责任认定原则"),
-    (
-        "打学科竞赛需要连续预约好几天怎么申请？",
-        "实验室审核与特殊预约说明.md",
-        "毕业设计与学科竞赛批量预约",
-    ),
-    (
-        "预约已经通过了但临时有事想改时间怎么办？",
-        "学生使用常见问题FAQ.md",
-        "已通过的预约想改时间怎么操作",
-    ),
-]
+from app import kb
+
+STAGES = ("Dense", "BM25", "RRF", "Rerank")
+POSITIVE = ("legacy", "direct", "paraphrase")
+NEGATIVE = ("missing", "unrelated")
+GROUP_NAMES = {
+    "legacy": "原题", "direct": "直接提问", "paraphrase": "口语改写",
+    "missing": "缺少依据", "unrelated": "无关问题",
+}
 
 
-def evaluate_retriever(name: str, search_fn):
-    hit1 = 0
-    hit3 = 0
-    mrr_sum = 0.0
-    missed_or_low = []
-
-    for query, exp_source, exp_section in RAG_CASES:
-        docs = search_fn(query, limit=3)
-        rank = None
-        for idx, d in enumerate(docs, start=1):
-            if d["source"] == exp_source and d["section"] == exp_section:
-                rank = idx
-                break
-
-        if rank == 1:
-            hit1 += 1
-            hit3 += 1
-            mrr_sum += 1.0
-        elif rank is not None:
-            hit3 += 1
-            mrr_sum += 1.0 / rank
-            missed_or_low.append((query, f"排第 {rank} 名", docs))
-        else:
-            missed_or_low.append((query, "前3未命中!", docs))
-
-    total = len(RAG_CASES)
-    print(f"\n====== {name} 评测结果（共 {total} 题）======")
-    print(f"Hit@1: {hit1}/{total} ({hit1 / total * 100:.1f}%)")
-    print(f"Hit@3: {hit3}/{total} ({hit3 / total * 100:.1f}%)")
-    print(f"MRR  : {mrr_sum / total:.4f}")
-
-    if missed_or_low:
-        print("\n--- 未排第1名或漏召回的题目 ---")
-        for q, status, docs in missed_or_low:
-            top3 = [f"{d['source']}>{d['section']}({d['score']})" for d in docs]
-            print(f"[{status}] {q}\n   实际Top3: {top3}")
+def load_cases(docs, path=EVAL_DIR / "rag_cases.json"):
+    """每条正例至少有一个可定位的目标章节。重复规则可以显式标注等价章节。"""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    available = {(d["source"], d["section"]) for d in docs}
+    covered = set()
+    cases = []
+    for entry in raw["sections"]:
+        target = (entry["source"], entry["section"])
+        targets = [target] + [tuple(x) for x in entry.get("also_accept", [])]
+        if target in covered or not set(targets) <= available:
+            raise ValueError(f"重复或不存在的章节 {targets}")
+        covered.add(target)
+        for group in POSITIVE:
+            if group == "legacy" and group not in entry:
+                continue
+            cases.append((group, entry[group], targets))
+    for group in NEGATIVE:
+        if not raw[group]:
+            raise ValueError(f"缺少负例 {group}")
+        cases.extend((group, q, []) for q in raw[group])
+    questions = [q.strip() for _, q, _ in cases]
+    if not all(questions) or len(set(questions)) != len(questions):
+        raise ValueError("题库中存在空问题或重复问题")
+    if available != covered:
+        raise ValueError(f"以下章节尚未覆盖，请补充用例 {available - covered}")
+    return cases
 
 
-import sys
-import time
-from pathlib import Path
+def local_search(docs):
+    """用与入库相同的 float16 向量，转 float32 在小语料上穷举余弦相似度。"""
+    import numpy as np
 
-BACKEND_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(BACKEND_DIR))
+    matrix = np.stack([kb.embeded_text(d["text"]) for d in docs]).astype(np.float32)
+    matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)
 
-from app.kb import search_kb, search_kb_hybrid, search_kb_rerank, warmup_kb
+    def search(question, limit):
+        query = kb.embed_query(question).astype(np.float32)
+        scores = matrix @ (query / np.linalg.norm(query))
+        return [
+            {**docs[i], "score": round(float(scores[i]), 4)}
+            for i in np.argsort(-scores, kind="stable")[:limit]
+        ]
 
-# 16 道检索专项评测题：(用户问题, 期望命中的文件名, 期望命中的章节名)
-RAG_CASES = [
-    # --- A. 精确术语 / 型号 / 参数 / 命令型 ---
-    ("nvidia-smi 报错掉卡怎么处理？", "GPU算力设备使用规范.md", "运行状态与异常处理"),
-    (
-        "RTX4090 单次最长可以预约几小时？",
-        "GPU算力设备使用规范.md",
-        "适用范围与预约限制",
-    ),
-    (
-        "/tmp 里的缓存文件什么时候会自动清理？",
-        "GPU算力设备使用规范.md",
-        "数据存储与自动清理机制",
-    ),
-    (
-        "机械臂 T1 模式首次调试的速度倍率上限是多少？",
-        "工业机械臂操作规程.md",
-        "示教与运行速度限制",
-    ),
-    (
-        "按下 E-Stop 后能不能自己复位继续跑？",
-        "工业机械臂操作规程.md",
-        "紧急情况与收尾归位",
-    ),
-    (
-        "示波器探头 1X 和 10X 档位平时优先选哪个？",
-        "电子测量仪器使用指南.md",
-        "示波器操作规范",
-    ),
-    (
-        "双通道测量时为什么接地夹连到 PE 线会短路？",
-        "电子测量仪器使用指南.md",
-        "共地短路风险防范",
-    ),
-    (
-        "信号发生器接单片机初始幅值建议控制在多少 Vpp 以下？",
-        "电子测量仪器使用指南.md",
-        "信号发生器操作规范",
-    ),
-    (
-        "示波器校准端自带的 1kHz 方波是干嘛的？",
-        "电子测量仪器使用指南.md",
-        "校准与归位收纳",
-    ),
-    (
-        "PLC 接线时 NPN 和 PNP 传感器需要注意什么？",
-        "PLC与自动化实训操作规范.md",
-        "适用范围与接线准备",
-    ),
-    (
-        "向 PLC 下载程序时开关应该拨到 STOP 还是 RUN？",
-        "PLC与自动化实训操作规范.md",
-        "程序下载与调试要求",
-    ),
-    # --- B. 口语 / 场景语义型 ---
-    ("实验台旁边可以放一杯奶茶吗？", "实验室安全准入与门禁规范.md", "用电与消防安全"),
-    (
-        "忘记带实体校园卡了怎么进实验室？",
-        "学生使用常见问题FAQ.md",
-        "忘记带校园卡可以进入实验室吗",
-    ),
-    ("设备正常用着坏了需要我赔钱吗？", "设备故障报修与损坏处理办法.md", "责任认定原则"),
-    (
-        "打学科竞赛需要连续预约好几天怎么申请？",
-        "实验室审核与特殊预约说明.md",
-        "毕业设计与学科竞赛批量预约",
-    ),
-    (
-        "预约已经通过了但临时有事想改时间怎么办？",
-        "学生使用常见问题FAQ.md",
-        "已通过的预约想改时间怎么操作",
-    ),
-]
+    return search
 
 
-def evaluate_retriever(name: str, search_fn):
-    hit1 = 0
-    hit3 = 0
-    mrr_sum = 0.0
-    missed_or_low = []
-    t0 = time.perf_counter()
+def evaluate_case(group, question, targets, dense_search):
+    # 只做一次稠密召回和一次关键词召回。融合、精排和线上复用同一套函数与配置。
+    dense = dense_search(question, limit=kb.RAG_RECALL_K)
+    bm25 = kb.search_bm25(question, limit=kb.RAG_RECALL_K)
+    fused = kb.fuse_kb_hits(dense, bm25, kb.RAG_CANDIDATE_K)
+    reranked = kb.rerank_candidates(question, fused)
+    result = {"group": group, "question": question, "targets": targets, "stages": {}}
+    for name, docs in zip(STAGES, (dense, bm25, fused, reranked), strict=True):
+        hits = docs[:kb.RAG_TOP_K]
+        rank = next(
+            (i for i, d in enumerate(hits, 1) if (d["source"], d["section"]) in targets),
+            None,
+        )
+        result["stages"][name] = {
+            "rank": rank,
+            "hits": [
+                {"id": d["id"], "section": d["section"],
+                 "score": d.get("score", d.get("bm25_score"))}
+                for d in hits
+            ],
+        }
+    return result
 
-    for query, exp_source, exp_section in RAG_CASES:
-        docs = search_fn(query, limit=3)
-        rank = None
-        for idx, d in enumerate(docs, start=1):
-            if d["source"] == exp_source and d["section"] == exp_section:
-                rank = idx
-                break
 
-        if rank == 1:
-            hit1 += 1
-            hit3 += 1
-            mrr_sum += 1.0
-        elif rank is not None:
-            hit3 += 1
-            mrr_sum += 1.0 / rank
-            missed_or_low.append((query, f"排第 {rank} 名", docs))
-        else:
-            missed_or_low.append((query, "前3未命中!", docs))
+def summarize(rows, stage):
+    ranks = [r["stages"][stage]["rank"] for r in rows if r["targets"]]
+    summary = {
+        "count": len(ranks),
+        "hit1": ranks.count(1),
+        "hit3": sum(rank is not None for rank in ranks),
+        "mrr3": sum(1 / rank for rank in ranks if rank) / len(ranks),
+    }
+    for group in NEGATIVE:
+        negatives = [r["stages"][stage]["hits"] for r in rows if r["group"] == group]
+        summary[group] = {"empty": negatives.count([]), "count": len(negatives)}
+    return summary
 
-    avg_ms = (time.perf_counter() - t0) * 1000 / len(RAG_CASES)
-    total = len(RAG_CASES)
-    print(f"\n====== {name} 评测结果（共 {total} 题，平均 {avg_ms:.1f} ms/题）======")
-    print(f"Hit@1: {hit1}/{total} ({hit1 / total * 100:.1f}%)")
-    print(f"Hit@3: {hit3}/{total} ({hit3 / total * 100:.1f}%)")
-    print(f"MRR  : {mrr_sum / total:.4f}")
 
-    if missed_or_low:
-        print("\n--- 未排第1名或漏召回的题目 ---")
-        for q, status, docs in missed_or_low:
-            top3 = [f"{d['source']}>{d['section']}({d['score']})" for d in docs]
-            print(f"[{status}] {q}\n   实际Top3: {top3}")
+def format_report(result):
+    lines = [
+        "# RAG 检索专项评测", "",
+        f"后端 {result['backend']}，{result['files']} 份文档，{result['sections']} 个章节，"
+        f"{result['chunks']} 个切片，共 {len(result['cases'])} 题。",
+        f"两路各召回 {kb.RAG_RECALL_K} 条，融合后取 {kb.RAG_CANDIDATE_K} 条精排，"
+        f"单次 Sigmoid，阈值 {kb.RAG_MIN_RERANK_SCORE}，最多返回 {kb.RAG_TOP_K} 条。",
+        "local 使用当前 Markdown 和本地 BGE 模型穷举余弦，milvus 使用已建集合。",
+        "命中按文件名和章节匹配。负例统计空结果次数，最终回答的正确性与拒答需单独评测。", "",
+        "| 方法 | Hit@1 | Hit@3 | MRR@3 | 库内缺答案返回空 | 无关提问返回空 |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for stage, s in result["summary"].items():
+        fields = [f"{s[k]}/{s['count']} ({s[k]/s['count']:.2%})" for k in ("hit1", "hit3")]
+        fields.append(f"{s['mrr3']:.4f}")
+        fields.extend(f"{s[k]['empty']}/{s[k]['count']}" for k in NEGATIVE)
+        lines.append(f"| {stage} | " + " | ".join(fields) + " |")
+    lines += ["", "## 精排分组表现", "",
+              "| 分组 | Hit@1 | Hit@3 | MRR@3 |", "|---|---:|---:|---:|"]
+    for group in POSITIVE:
+        subset = [r for r in result["cases"] if r["group"] == group]
+        if subset:
+            s = summarize(subset, "Rerank")
+            lines.append(f"| {GROUP_NAMES[group]} | {s['hit1']}/{s['count']} | "
+                         f"{s['hit3']}/{s['count']} | {s['mrr3']:.4f} |")
+    lines += ["", "## 需要复核的结果", "",
+              "列出精排第一名未命中或负例仍有返回的题目。分数仅用于相关性排序。",
+              "", "| 问题 | 预期章节 | 精排首条结果及分数 |", "|---|---|---|"]
+    for r in result["cases"]:
+        s = r["stages"]["Rerank"]
+        if s["rank"] == 1 or (not r["targets"] and not s["hits"]):
+            continue
+        first = s["hits"][0] if s["hits"] else None
+        actual = f"{first['section']} ({first['score']:.4f})" if first else "空"
+        expected = " / ".join(t[1] for t in r["targets"]) or "无答案"
+        lines.append(f"| {r['question']} | {expected} | {actual} |")
+    lines += ["", "## 各组题目", "", "正例显示目标排名，前三未命中记为 ×。负例显示返回条数。",
+              "", "| 分组 | 问题 | 预期章节 | Dense | BM25 | RRF | Rerank |",
+              "|---|---|---|---:|---:|---:|---:|"]
+    for r in result["cases"]:
+        targets = " / ".join(t[1] for t in r["targets"]) or "无答案"
+        values = [str(s["rank"] or "×") if r["targets"] else str(len(s["hits"]))
+                  for s in r["stages"].values()]
+        lines.append(f"| {GROUP_NAMES[r['group']]} | {r['question']} | {targets} | "
+                     + " | ".join(values) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=["milvus", "local"], default="milvus")
+    parser.add_argument("--output", type=Path, help="报告路径前缀，同时生成 .json 和 .md")
+    args = parser.parse_args()
+    docs = kb.get_bm25_index()["docs"]
+    cases = load_cases(docs)
+    if args.backend == "milvus":
+        kb.warmup_kb()
+        search = kb.search_kb
+    else:
+        search = local_search(docs)
+    rows = []
+    for i, case in enumerate(cases, 1):
+        rows.append(evaluate_case(*case, search))
+        if i % 20 == 0:
+            print(f"已完成 {i}/{len(cases)}", flush=True)
+    result = {
+        "backend": args.backend,
+        "files": len({d["source"] for d in docs}),
+        "chunks": len(docs),
+        "sections": len({(d["source"], d["section"]) for d in docs}),
+        "candidate_k": kb.RAG_CANDIDATE_K,
+        "min_rerank_score": kb.RAG_MIN_RERANK_SCORE,
+        "summary": {stage: summarize(rows, stage) for stage in STAGES},
+        "cases": rows,
+    }
+    report = format_report(result)
+    print(report.split("## 各组题目")[0])
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.with_suffix(".json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        args.output.with_suffix(".md").write_text(report, encoding="utf-8")
 
 
 if __name__ == "__main__":
-    warmup_kb()
-    evaluate_retriever("Stage 1: 纯向量检索 (Dense Only)", search_kb)
-    evaluate_retriever("Stage 2: 混合检索 (Dense + BM25 + RRF)", search_kb_hybrid)
-    evaluate_retriever("Stage 3: 混合检索 + Cross-Encoder Rerank", search_kb_rerank)
-
-    noise_q = "今天食堂中午有什么菜？"
-    print("\n--- 无关问题过滤测试 ---")
-    print("纯向量返回条数:", len(search_kb(noise_q)))
-    print("混合+RRF返回条数:", len(search_kb_hybrid(noise_q)))
-    print("混合+Rerank返回条数:", len(search_kb_rerank(noise_q)))
-
-
-if __name__ == "__main__":
-    warmup_kb()
-    evaluate_retriever("Stage 1: 纯向量检索 (Dense Only)", search_kb)
-    evaluate_retriever("Stage 2: 混合检索 (Dense + BM25 + RRF)", search_kb_hybrid)
-    evaluate_retriever("Stage 3: 混合检索 + Cross-Encoder Rerank", search_kb_rerank)
-
-    noise_q = "今天食堂中午有什么菜？"
-    print("\n--- 无关问题过滤测试 ---")
-    print("纯向量返回条数:", len(search_kb(noise_q)))
-    print("混合+RRF返回条数:", len(search_kb_hybrid(noise_q)))
-    print("混合+Rerank返回条数:", len(search_kb_rerank(noise_q)))
+    main()

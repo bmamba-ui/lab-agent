@@ -213,7 +213,7 @@ async def main():
         mcp_tools = await load_mcp_tools()
         combined = mcp_tools + LOCAL_ONLY_TOOLS
         names = [t.name for t in combined]
-        assert len(names) == 12 and len(set(names)) == 12, f"工具重复或数量不符: {names}"
+        assert len(names) == 17 and len(set(names)) == 17, f"工具重复或数量不符: {names}"
         dup_caught = False
         try:
             build_agent_graph(tools=[search_open_labs, search_open_labs])

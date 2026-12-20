@@ -226,10 +226,14 @@ async def main():
             res_c = await g2.ainvoke(
                 {"messages": [{"role": "user", "content": "清空我的偏好记忆"}], "user_id": 1}
             )
-            assert res_c["user_memory"]["hasPreferences"] is False
+            assert agent_mod.build_chat_result(res_c)["requiresMemoryClearConfirmation"]
+            with SessionLocal() as db:
+                u1 = db.get(User, 1)
+                assert get_my_ai_memory(db, u1).data["preferredEquipment"] == "工业机械臂"
+                assert delete_my_ai_memory(db, u1).data["hasPreferences"] is False
         finally:
             agent_mod.get_base_chat_model = orig_get_model
-        print("[4] 对话内工具 manage_user_memory: update/clear 及状态同步全部 PASS")
+        print("[4] 对话内工具 manage_user_memory: update / 请求清空 / 独立确认全部 PASS")
 
         print("\n====== 全部 4 项跨会话长期记忆专项测试 PASS！======")
     finally:
