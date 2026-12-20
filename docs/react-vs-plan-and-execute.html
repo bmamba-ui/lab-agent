@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>先列计划，还是先查一步？ · LabSpace</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f0;color:#173c3c;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1090px;margin:auto;padding:32px 24px 55px}p,h1,h2,h3{margin:0 0 9px}h1{font-size:clamp(26px,4vw,38px);letter-spacing:-1px}h2{font-size:22px}h3{font-size:17px}a,summary{color:#14655e}small,footer{color:#516763;font-size:14px}
+nav,.bar,header{display:flex;gap:8px;align-items:center;flex-wrap:wrap}header{justify-content:space-between;margin-bottom:13px}
+button{line-height:1.5;font-family:inherit;font-size:15px;font-weight:600;background:#fff;color:#145751;border:1px solid #b3ccc4;padding:9px 14px;border-radius:8px;cursor:pointer}button:hover{border-color:#11786c}button[aria-pressed=true],#next{background:#0d5956;color:white;border-color:#0d5956}button:disabled{opacity:.4;cursor:default}
+blockquote{margin:18px 0 12px;border-left:4px solid #c28436;padding:4px 14px;font-size:18px;font-weight:600}
+.bar{margin:14px 0}.bar span{margin-right:auto;font-variant-numeric:tabular-nums}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:15px}.card{min-width:0;overflow-wrap:anywhere;padding:18px 22px 16px;background:white;border:1px solid #d4dfd9;border-radius:13px;border-top:4px solid #16857b}.plan{border-top-color:#c88430}.plan small{color:#8c5419}
+.row{display:flex;gap:10px;align-items:baseline;margin:7px 0;background:#f5f7f5;border-radius:6px;padding:7px 10px}.row b{min-width:46px;font-size:13px;letter-spacing:.5px}.now{color:#124944;background:#dcf0e8}.plan .now{background:#faedd8;color:#814915}.skip{text-decoration:line-through;color:#687873}.hint{padding:14px 18px;background:#e3ede6;border-radius:10px;margin:16px 0}
+code{font:14px/1.6 Consolas,monospace;overflow-wrap:anywhere}details{margin:10px 0}summary{cursor:pointer;font-weight:600}pre{font:14px/1.65 Consolas,monospace;background:#153d40;color:#eff8f5;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:8px;padding:14px;max-height:350px;overflow:auto;margin:6px 0}footer{border-top:1px solid #c9d7d0;padding-top:14px;margin-top:20px}
+@media(max-width:710px){main{padding:19px 13px}.cols{grid-template-columns:1fr}.card{padding:13px 15px}button{font-size:14px;padding:7px 10px}nav{gap:6px}.bar{gap:6px}header{font-size:14px}.row{font-size:15px}.bar span{font-size:14px}}
+</style></head>
+<body><main>
+<header><small>LabSpace　/　架构面试 02</small><a href="agent-vs-function-calling.html">回看第一题 · 工具调用</a></header>
+<h1>先列计划，还是先查一步？</h1>
+<p>切换场景，再逐步揭示工具返回的数据。留意两边在第一次查询前，已经决定了哪些事。</p>
+<nav id="cases" aria-label="场景"></nav>
+<blockquote id="user"></blockquote>
+<div class="bar"><span id="position"></span><button id="restart">重看</button><button id="back">上一步</button><button id="next">下一步 →</button></div>
+<section class="cols" aria-live="polite">
+<article class="card"><small>项目实录　/　V5 第一次试验</small><h2>ReAct 风格</h2><div id="actual"></div></article>
+<article class="card plan"><small>对照设计　/　项目尚未实现</small><h2>Plan-and-Execute</h2><div id="plan"></div></article>
+</section>
+<div class="hint" id="tip"></div>
+<details id="details"><summary id="title"></summary><pre id="payload"></pre></details>
+<footer><p id="meta"></p>
+<p>数据来自 2026 年 12 月 16 日的离线评测。ReAct 按该次记录的调用顺序展示，Plan-and-Execute 是手写的计划示意，复用相同的工具观察。每一步对齐一次业务进展，两边的模型调用次数和耗时不可据此比较。</p>
+<p>点击「查看本步数据」可查看工具参数与结果。草稿和推荐场景的状态增量来自使用已记录动作的本地回放。知识库场景只展示历史记录。整个页面离线运行，不发请求，也不会提交预约。</p></footer>
+</main>
+<script>
+const data={"draft-05": {"user_text": "帮我申请2026-12-19下午两点到三点的研讨室3，只订房间。", "answer": "已为你整理好待确认的预约资料：\n\n- 实验室：研讨室3（西楼B103，可容纳12人）\n- 日期：2026-12-19\n- 时间：14:00–15:00\n- 类型：仅预约实验室（不含设备）\n- 备注：无\n\n该时段在开放时间（08:00–20:00）内，且与当天已有占用（10:00–11:00）不冲突。\n\n预约**尚未提交**，请核对卡片后点击「确认提交」。", "tool_trace": [{"name": "search_open_labs", "call_id": "call_00_ihbCa5mDotQmqu5aOOD53202", "args": {"keyword": "研讨室3"}, "result": {"total": 1, "labs": [{"id": 3, "name": "研讨室3", "location": "西楼B103", "capacity": 12, "open_time": "08:00", "close_time": "20:00"}]}, "status": "success", "has_error": false}, {"name": "get_lab_booked_slots", "call_id": "call_00_NxE84FKKI76mS482R0249273", "args": {"lab_id": 3, "reservation_date": "2026-12-19"}, "result": {"lab_id": 3, "lab_name": "研讨室3", "date": "2026-12-19", "open_time": "08:00", "close_time": "20:00", "booked_slots": [{"start_time": "10:00", "end_time": "11:00"}]}, "status": "success", "has_error": false}, {"name": "prepare_lab_reservation", "call_id": "call_00_pAxSviLRgncRnxNSmTTr2201", "args": {"lab_id": 3, "reservation_date": "2026-12-19", "start_time": "14:00", "end_time": "15:00"}, "result": {"reservationDraft": {"lab_id": 3, "lab_name": "研讨室3", "equipment_id": null, "date": "2026-12-19", "start_time": "14:00", "end_time": "15:00", "remark": ""}, "message": "预约资料已整理，请用户核对卡片后确认提交。"}, "status": "success", "has_error": false}], "n": 4, "updates": [{}, {}, {"active_draft": {"draft_type": "reservation", "lab_id": 3, "lab_name": "研讨室3", "equipment_id": null, "date": "2026-12-19", "start_time": "14:00", "end_time": "15:00", "remark": ""}, "active_task": {"type": "reservation_booking", "stage": "draft_pending"}}]}, "draft-09": {"user_text": "2026-12-19研讨室3从晚上七点半订到九点。", "answer": "研讨室3（西楼B103）的开放时间是 08:00–20:00，您要求的 19:30–21:00 超出了闭馆时间（20:00），因此无法预约。\n\n建议您把结束时间调整到 20:00 之前（例如 18:30–20:00）。需要我帮您查询当天该时段的占用情况，或推荐其他可用时段吗？", "tool_trace": [{"name": "search_open_labs", "call_id": "call_00_oeMc4oit6BEGBhXEmEOg3409", "args": {"keyword": "研讨室3"}, "result": {"total": 1, "labs": [{"id": 3, "name": "研讨室3", "location": "西楼B103", "capacity": 12, "open_time": "08:00", "close_time": "20:00"}]}, "status": "success", "has_error": false}], "n": 2, "updates": [{}]}, "draft-10": {"user_text": "订2026-12-19研讨室1，几点还没想好。", "answer": "请问您想预约 2026-12-19 研讨室1 的哪个时间段（起止时间）？确定后我再帮您查询当天占用情况并整理预约资料。", "tool_trace": [], "n": 1, "updates": []}, "planning-09": {"user_text": "2026-12-19 12:00至14:00之间找能坐36人的房间，用120分钟。只推荐。", "answer": "2026-12-19 12:00–14:00（120 分钟）可容纳至少 36 人的推荐方案：\n\n| 方案 | 实验室 | 位置 | 容纳人数 | 开放时间 | 说明 |\n|---|---|---|---|---|---|\n| 1 | 研讨室1 | 西楼B101 | 36 | 08:00–20:00 | 满足 36 人需求；当天已有 1 条占用，但本时段空闲 |\n| 2 | 研讨室2 | 西楼B102 | 40 | 08:00–20:00 | 满足 36 人需求；当天暂无其他占用 |\n\n以上仅为推荐，尚未生成预约草稿。如需预约，请告诉我选择哪个方案。", "tool_trace": [{"name": "recommend_reservation_slots", "call_id": "call_00_mHoxM8FroMy6QgcGMEDj7025", "args": {"resource_type": "lab", "reservation_date": "2026-12-19", "duration_minutes": 120, "min_capacity": 36, "earliest_start": "12:00", "latest_end": "14:00", "limit": 5}, "result": {"resource_type": "lab", "date": "2026-12-19", "duration_minutes": 120, "total_candidates": 2, "recommendations": [{"rank": 1, "lab_id": 1, "lab_name": "研讨室1", "location": "西楼B101", "capacity": 36, "open_time": "08:00", "close_time": "20:00", "date": "2026-12-19", "start_time": "12:00", "end_time": "14:00", "match_reason": "容纳 36 人（满足 ≥36 人需求）；当天已有 1 条占用，本时段空闲", "min_capacity": 36}, {"rank": 2, "lab_id": 2, "lab_name": "研讨室2", "location": "西楼B102", "capacity": 40, "open_time": "08:00", "close_time": "20:00", "date": "2026-12-19", "start_time": "12:00", "end_time": "14:00", "match_reason": "容纳 40 人（满足 ≥36 人需求）；当天暂无其他占用", "min_capacity": 36}], "message": "共找到 2 个可用方案，已按匹配度精选前 2 个。"}, "status": "success", "has_error": false}], "n": 2, "updates": [{"recommendations": [{"rank": 1, "lab_id": 1, "lab_name": "研讨室1", "location": "西楼B101", "capacity": 36, "open_time": "08:00", "close_time": "20:00", "date": "2026-12-19", "start_time": "12:00", "end_time": "14:00", "match_reason": "容纳 36 人（满足 ≥36 人需求）；当天已有 1 条占用，本时段空闲", "min_capacity": 36}, {"rank": 2, "lab_id": 2, "lab_name": "研讨室2", "location": "西楼B102", "capacity": 40, "open_time": "08:00", "close_time": "20:00", "date": "2026-12-19", "start_time": "12:00", "end_time": "14:00", "match_reason": "容纳 40 人（满足 ≥36 人需求）；当天暂无其他占用", "min_capacity": 36}], "constraints": {"resource_type": "lab", "reservation_date": "2026-12-19", "duration_minutes": 120, "min_capacity": 36, "earliest_start": "12:00", "latest_end": "14:00", "limit": 5}, "active_task": {"type": "reservation_planning", "stage": "recommendations_ready", "count": 2}}]}, "rag-11": {"user_text": "预约爽约后申诉表要交给哪个办公室？", "answer": "知识库中未检索到关于爽约申诉表提交办公室的规定，暂时无法确认。建议联系实验室管理部门咨询。", "tool_trace": [{"name": "search_lab_policies", "call_id": "call_00_n0SlAtV6RHBGHxakmG3O1288", "args": {"query": "预约爽约 申诉表 提交 办公室"}, "result": {"matched": 0, "items": [], "message": "知识库中未检索到与该问题相关的规则或操作说明。"}, "status": "success", "has_error": false}, {"name": "search_lab_policies", "call_id": "call_00_8W3NoyoloulBKOQ2ZXWw6235", "args": {"query": "爽约 违约 处理 申诉"}, "result": {"matched": 0, "items": [], "message": "知识库中未检索到与该问题相关的规则或操作说明。"}, "status": "success", "has_error": false}], "n": 3}};
+const room=['核实房间和开放时间','查当天占用，检查时段冲突','通过校验后整理待确认草稿'];
+const first='首个动作相同。ReAct 只发出查房请求，Plan-and-Execute 在查房前就有了三项任务。';
+const cases=[
+['draft-05','下午可约',room,['查到研讨室3，ID 为 3，20:00 闭馆。','当天仅 10:00–11:00 被占用。','得到 14:00–15:00 的待确认草稿。'],[first,'时间在开放范围内。ReAct 这时才发出查占用请求，Plan-and-Execute 推进到计划第 2 项。','目标时段空闲，草稿工具仍会再次校验预约规则。','草稿进入 draft_pending。两种设计的权限边界相同，提交都需要用户确认。'],'返回待确认草稿','计划完成，等待用户确认'],
+['draft-09','晚上越界',room,['查到研讨室3，ID 为 3，20:00 闭馆。'],[first,'21:00 已超过闭馆时间。ReAct 直接停止，Plan-and-Execute 根据新事实取消后两项。两者都无需查询占用。'],'说明越界，询问要不要另查时段','调整计划，停止原申请并询问用户'],
+['draft-10','时间缺失',['向用户收集起止时间'],[],['输入缺少关键条件。两种设计都能先追问，规划器也可以在生成完整计划之前暂停。'],'询问起止时间，未调用工具','等待用户补充时间'],
+['planning-09','只要推荐',['计算满足条件的候选房间','汇总结果，不生成草稿'],['返回研讨室1（36 座）及研讨室2（40 座）。'],['一项工具已能处理容量、开放时间、占用和排序。Plan-and-Execute 的任务计划与工具返回的预约方案是两种数据。','ReAct 把 2 个候选存入 recommendations。Plan-and-Execute 还要跟踪汇总任务。短请求的执行计划能够提供多少额外价值？'],'列出两间房，未生成草稿','执行第 2 项并结束'],
+['rag-11','检索落空',['检索申诉表提交地点','核对依据并回答'],['首次检索返回 0 条。','更换关键词后仍返回 0 条。'],['观察首次查询结果，看看两种设计如何处理缺少依据的情况。','ReAct 选择更换关键词。Plan-and-Execute 示例由规划器在回答前插入一项补查任务。','两次检索都没找到依据，不能据此推断具体办公室。'],'说明无法确认并建议咨询','按现有证据回答并结束']
+];
+const $=id=>document.getElementById(id);
+let choice=0,step=0;
+function line(tag,txt,cls=''){return '<div class="row '+cls+'"><b>'+tag+'</b><div>'+txt+'</div></div>'}
+cases.forEach((c,i)=>{const b=document.createElement('button');b.textContent=c[1];b.onclick=()=>{choice=i;step=0;render()};$('cases').append(b)});
+function render(){
+ const [id,label,initial,obs,tips,ending,finish]=cases[choice],t=data[id],tr=t.tool_trace,end=step===tr.length;
+ [...$('cases').children].forEach((b,i)=>b.setAttribute('aria-pressed',String(i===choice)));
+ $('user').textContent=t.user_text;$('position').textContent='第 '+(step+1)+' / '+(tr.length+1)+' 步';
+ $('back').disabled=$('restart').disabled=!step;$('next').disabled=end;
+ let left='';
+ for(let k=0;k<step;k++)left+=line('观察 '+(k+1),'<code>'+tr[k].name+'</code><br>'+obs[k]);
+ left+=line(end?'答复':'请求',end?ending:'<code>'+tr[step].name+'</code>','now');
+ $('actual').innerHTML=left+'<small>已看过 '+step+' 次工具返回 · 无独立的待执行步骤清单</small>';
+ let plan=initial.slice(),cancel=id==='draft-09'&&end;
+ if(id==='rag-11'&&step)plan.splice(1,0,'换关键词补查申诉规则');
+ let right='<p>'+(cancel?'已调整计划':id==='rag-11'&&step?'已插入补查任务':'本次请求的显式计划')+'</p>';
+ plan.forEach((x,k)=>{let state=cancel&&k>0?'取消':k<step?'完成':k===step?'当前':'待办';right+=line(state,(k+1)+'. '+x,state==='取消'?'skip':state==='当前'?'now':'')});
+ if(end)right+=line('结果',finish,'now');
+ $('plan').innerHTML=right;$('tip').textContent=tips[step];
+ let obj={};
+ if(step){const a=tr[step-1];obj.previous_tool={name:a.name,args:a.args,result:a.result};if(t.updates)obj.sync_task_state=t.updates[step-1]}
+ if(!end)obj.next_tool={name:tr[step].name,args:tr[step].args};else obj.answer=t.answer;
+ $('title').textContent='查看本步数据 · '+(end?'含最终原文':'含下一次调用的参数');
+ $('payload').textContent=JSON.stringify(obj,null,2);
+ $('meta').textContent='V5-'+id+'-1　/　这条完整记录共调用模型 '+t.n+' 次，调用工具 '+tr.length+' 次。';
+}
+$('next').onclick=()=>{step++;render()};$('back').onclick=()=>{step--;render()};$('restart').onclick=()=>{step=0;render()};render();
+</script></body></html>

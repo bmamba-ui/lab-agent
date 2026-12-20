@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>跟着数据走 · LabSpace</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#162f39;background:#f2f5f6;font:16px/1.7 system-ui,"Microsoft YaHei",sans-serif}
+main{width:min(1150px,94%);margin:auto;padding:20px 0 38px}
+header,.controls,.pair,.bar,.route{display:flex;align-items:center;gap:12px}
+header,.controls,.bar{justify-content:space-between;flex-wrap:wrap}
+header{font-size:14px;border-bottom:1px solid #ccd9de;padding-bottom:14px}
+header b{letter-spacing:.06em}a{color:#066359;text-underline-offset:4px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(25px,4vw,36px);margin:21px 0 2px;letter-spacing:-.02em}
+h2{font-size:clamp(20px,3vw,26px);line-height:1.45;margin:16px 0 7px}h3{font-size:16px}
+button,select{font:inherit;cursor:pointer;border-radius:9px;background:white;color:inherit;border:1px solid #c9d6dd;padding:8px 14px}
+button:hover:not(:disabled){border-color:#007268}button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #e88c23;outline-offset:2px}
+nav{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:20px 0 12px}
+nav button{font-weight:650;text-align:left;padding:12px 16px}
+nav button[aria-pressed=true],#next{color:white;background:#08635b;border-color:#08635b}
+button:disabled{opacity:.42;cursor:default}
+article,details{background:white;border:1px solid #d8e2e5;border-radius:15px}
+article{padding:clamp(14px,2.5vw,30px)}
+small,.muted,.bar{font-size:14px;color:#48626c}
+#tabs{display:flex;gap:7px;flex-wrap:wrap}
+#tabs button{font-size:14px;padding:5px 10px;border-radius:20px}
+#tabs button[aria-pressed=true]{background:#dcf4ec;border-color:#67ad9e;color:#00534c}
+.route{margin:15px 0 0;color:#006457;font-weight:650;font-size:15px;flex-wrap:wrap;gap:8px}
+.pair{align-items:stretch;margin:16px 0;gap:14px}
+.box{background:#102936;flex:1;min-width:0;border-radius:12px;overflow:hidden;color:#f1f7fb}
+.box div{font-size:14px;font-weight:600;background:#1c3a49;padding:10px 15px;color:#cde8f5}
+.box:last-child div{background:#154844;color:#c8f5e6}
+pre,code{font:14px/1.6 Consolas,ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+pre{padding:14px 16px;tab-size:2}
+mark{background:#ffdf8d;color:#152734;border-radius:4px;padding:1px 2px}
+#key{padding:12px 15px;background:#fff5d8;color:#634509;border-radius:9px}
+#check{margin:11px 0 0}#src{font-size:13px;display:block;margin-top:8px;color:#45626d}
+.controls{margin-top:17px;border-top:1px solid #dde5e9;padding-top:15px}
+details{margin:11px 0;padding:0 18px}summary{cursor:pointer;font-weight:650;padding:13px 0}
+details p{margin-bottom:12px}details pre{background:#f1f5f7;margin:10px 0 18px;border-radius:8px}
+details h3{margin-top:12px}
+#errors{border:1px solid #95bdb9;padding:10px 14px;background:#eff9f7;border-radius:10px}
+select{max-width:100%;font-size:15px}footer{margin:20px 0;line-height:1.8}
+[hidden]{display:none!important}
+@media(max-width:760px){nav{grid-template-columns:1fr 1fr}nav button{padding:9px;font-size:14px}.pair{display:grid;grid-template-columns:minmax(0,1fr)}pre{font-size:13px;padding:12px}#pos{display:none}select{display:block;width:100%;margin-top:8px}article{padding:14px}}
+</style></head>
+<body><main>
+<header><b>LabSpace　/　跟着数据走</b><span>离线回放 · 测试用户 23 · 2026 年 12 月 14 日录制</span></header>
+<h1>一句话怎样变成一条预约？</h1>
+<p>先看两块深色区域。左边是上一步交来的数据，右边是下一步拿到的数据。<mark>黄色</mark>标出值得跟踪的字段。手机上从上往下读。</p>
+<nav id="cases" aria-label="切换案例"></nav>
+<article>
+<div id="tabs" aria-label="当前案例的步骤"></div>
+<label id="errors" hidden>选择一个已测试的输入　<select id="error"></select></label>
+<div aria-live="polite">
+<h2 id="question"></h2>
+<p id="intro"></p>
+<div class="route" id="route"></div>
+<div class="pair">
+<div class="box"><div id="from"></div><pre id="before"></pre></div>
+<div class="box"><div id="to"></div><pre id="after"></pre></div>
+</div>
+<p id="key"></p><p id="check"></p><code id="src"></code>
+</div>
+<div class="controls"><button id="prev">← 上一步</button><small id="pos"></small><button id="next">下一步 →</button></div>
+</article>
+<details id="trace"><summary>展开这次请求的记录，查看消息、工具结果和返回字段</summary><div id="records"></div></details>
+<details><summary>为什么一个问题可以连续调两个工具？看这段简化的程序</summary>
+<p>把 Agent 当成反复读写同一个消息列表的程序。每次调用模型都能看到本轮前面新增的内容。下面用伪代码说明例 1 的顺序，省略了历史裁剪、异常处理和执行步数上限。</p>
+<pre>消息列表 = [用户问题]
+重复执行：
+    回复 = 模型(系统说明 + 消息列表, 可用工具清单)
+    把 回复 追加到 消息列表
+    如果 回复.tool_calls 为空：
+        结束循环
+    对每个工具请求：
+        按 name 找到函数，检查参数和编号来源
+        运行函数，把结果和调用编号一起追加到消息列表
+    根据工具结果更新当前草稿、推荐等状态
+从最后的回复取文字，从本轮的工具结果取卡片</pre>
+<p>在第一条查询中，传给模型的消息依次增加。系统说明每次都放在最前面。下面只写出每条消息的作用。</p>
+<pre>第 1 次：用户提问
+         → 提出调用 q1，去查名字
+第 2 次：用户提问 + q1 请求 + q1 结果（房间 6）
+         → 提出调用 q2，去查房间 6 的占用
+第 3 次：用户提问 + q1 请求 + q1 结果 + q2 请求 + q2 结果
+         → 回答 10:00–12:00 已被占用，调用列表为空</pre>
+<p>真正的分支写在 <code>backend/app/ai/agent.py:445</code>。这里是一次用户请求中的三次模型调用。开始下一轮时，历史会被裁剪，程序还会补上当前任务摘要。点选推荐和确认按钮各有独立的后端接口，这两步都不用再调用模型。</p></details>
+<details><summary>怎么读花括号、方括号、引号和反斜杠？</summary>
+<p><code>{"lab_id":6}</code> 是一个对象。冒号左边是名字，右边是值。<code>6</code> 是数字，<code>"6"</code> 是文本。<code>null</code> 表示这个位置没有值，例如只预约房间时设备编号为空。</p>
+<p><code>{"labs":[{"id":6}]}</code> 中的方括号表示列表。程序从 0 开始数，所以 <code>labs[0].id</code> 就是第一间房的编号 6。用户看到的方案序号 rank 从 1 开始。</p>
+<p>网页先用 JSON.stringify 把对象变成 JSON 文本。后端读成 Python 对象。工具返回的字典进入 ToolMessage 后，content 通常是 JSON 文本。把这段文本放进另一层 JSON，就会看见 <code>\"</code>。程序解析内层文本后又可以按字段取值。</p>
+<p>聊天的流式响应把每条事件写成 <code>data:</code> 加一段 JSON，用空行隔开。浏览器收到的一个字节块可能只有半条事件，所以先拼接、按空行切开，再对每条执行 JSON.parse。</p></details>
+<details><summary>编号太多了，哪个用在哪里？</summary>
+<p>按这次回放的顺序读。用户 23 发起会话 31，房间 6 出现在推荐消息 4 的第 1 个方案里。选中后得到草稿消息 5，改时间后换成消息 7。确认 7 才创建预约 42，回执放在消息 8。取消时又有单独的草稿消息 10 和回执消息 11。</p>
+<p>请求里的 session_id 与响应里的 sessionId 都是 31。后端还会根据会话找到 thread_id，用它取回之前的运行状态。q1 和 q2 只用来把某次工具请求与结果配对。进度事件的 id 标识一次工具运行，traceId 用来查一轮对话的运行记录。</p></details>
+<details><summary>哪些数据是真的？哪些地方用了模拟？</summary>
+<p>在项目 597adba 的后端上，用进程内 HTTP 客户端提交请求。使用测试登录凭证、SQLite 内存数据库和内存对话存储。测试数据含一条别人在 10:00–12:00 的预约。没有读写业务库。网页只回放保存的数据，不发起请求。</p>
+<p>模型的调用选择、参数和回答由脚本预设。工具、状态图、后端校验、写库及响应由项目运行产生。图里的消息是框架整理过的字段，未记录供应商原始网络包。展示时选取部分字段、展开 JSON 字符串，过程按用途分组。可展开每步下方的记录核对。</p>
+<p>主线使用推荐卡片，保留了最低人数。直接指定房间走 prepare_lab_reservation 时，当前工具没有 min_capacity 参数，不能假设所有路径都做了同样的人数校验。</p></details>
+<footer class="muted">在编辑器里按 Ctrl+P 输入每步下方的文件路径和行号。也可以返回 <a href="./start-here.html">预约流程演示</a>。</footer>
+</main>
+<script id="capture" type="application/json">{"query":{"path":"/api/ai/chat/stream","body":{"message":"12月18日物联网实验室几点被占用了？"},"http":200,"events":[{"type":"status","message":"正在处理..."},{"type":"tool_start","id":"01a2732a-5583-7375-b852-a0012b3c72f1","label":"查询开放实验室","message":"正在查询开放实验室..."},{"type":"tool_end","id":"01a2732a-5583-7375-b852-a0012b3c72f1","label":"查询开放实验室","message":"查询开放实验室已返回"},{"type":"tool_start","id":"01a2732a-558e-7320-86ab-cd15c310e7e1","label":"查询实验室占用时段","message":"正在查询实验室占用时段..."},{"type":"tool_end","id":"01a2732a-558e-7320-86ab-cd15c310e7e1","label":"查询实验室占用时段","message":"查询实验室占用时段已返回"},{"type":"token","content":"12月18日，物联网实验室"},{"type":"token","content":"10:00–12:00 已被占用。"},{"type":"done","traceId":"ff48b757c3f245f6","content":"12月18日，物联网实验室10:00–12:00 已被占用。","sources":[],"toolSteps":["查询开放实验室:完成","查询实验室占用时段:完成"],"reservationDraft":null,"cancellationDraft":null,"recommendations":[],"sessionId":31,"sessionTitle":"12月18日物联网实验室几点被占用了？","messageId":2}],"models":[["system","human"],["system","human","ai","tool"],["system","human","ai","tool","ai","tool"]],"turn":[{"type":"human","content":"12月18日物联网实验室几点被占用了？"},{"type":"ai","content":"","tool_calls":[{"name":"search_open_labs","args":{"keyword":"物联网"},"id":"q1","type":"tool_call"}]},{"type":"tool","content":"{\"total\": 1, \"labs\": [{\"id\": 6, \"name\": \"物联网实验室\", \"location\": \"A206\", \"capacity\": 36, \"open_time\": \"09:00\", \"close_time\": \"20:00\"}]}","name":"search_open_labs","tool_call_id":"q1","status":"success"},{"type":"ai","content":"","tool_calls":[{"name":"get_lab_booked_slots","args":{"lab_id":6,"reservation_date":"2026-12-18"},"id":"q2","type":"tool_call"}]},{"type":"tool","content":"{\"lab_id\": 6, \"lab_name\": \"物联网实验室\", \"date\": \"2026-12-18\", \"open_time\": \"09:00\", \"close_time\": \"20:00\", \"booked_slots\": [{\"start_time\": \"10:00\", \"end_time\": \"12:00\"}]}","name":"get_lab_booked_slots","tool_call_id":"q2","status":"success"},{"type":"ai","content":"12月18日，物联网实验室10:00–12:00 已被占用。","tool_calls":[]}],"graph_input":{"messages":[{"role":"user","content":"12月18日物联网实验室几点被占用了？"}],"user_id":23,"user_memory":{"userId":23,"enabled":true,"autoLearn":true,"preferredLab":null,"preferredEquipment":null,"preferredPeriod":null,"usualDuration":null,"defaultRemark":null,"customNotes":null,"hasPreferences":false,"updateTime":null},"outbox_notices":[],"active_draft":null},"graph_config":{"configurable":{"thread_id":"u23_057f9e1daf9f"},"recursion_limit":24},"state":{"user_id":23,"active_task":null,"active_draft":null,"constraints":null,"recommendations":null}},"plan":{"path":"/api/ai/chat/stream","body":{"session_id":31,"message":"12月18日14点到18点，找间能坐35人的实验室，连用两小时，推荐一个。"},"http":200,"events":[{"type":"status","message":"正在处理..."},{"type":"tool_start","id":"01a2732a-55a3-75c4-92f3-c16ac64e41d6","label":"智能规划可用预约方案","message":"正在智能规划可用预约方案..."},{"type":"tool_end","id":"01a2732a-55a3-75c4-92f3-c16ac64e41d6","label":"智能规划可用预约方案","message":"智能规划可用预约方案已返回"},{"type":"token","content":"推荐物联网实验室，"},{"type":"token","content":"14:00–16:00。"},{"type":"done","traceId":"4d396d1ffe434e5c","content":"推荐物联网实验室，14:00–16:00。","sources":[],"toolSteps":["智能规划可用预约方案:完成"],"reservationDraft":null,"cancellationDraft":null,"recommendations":[{"rank":1,"lab_id":6,"lab_name":"物联网实验室","location":"A206","capacity":36,"open_time":"09:00","close_time":"20:00","date":"2026-12-18","start_time":"14:00","end_time":"16:00","match_reason":"容纳 36 人（满足 ≥35 人需求）；当天已有 1 条占用，本时段空闲","min_capacity":35}],"sessionId":31,"sessionTitle":"12月18日物联网实验室几点被占用了？","messageId":4}],"models":[["system","human","ai","human"],["system","human","ai","human","ai","tool"]],"turn":[{"type":"human","content":"12月18日14点到18点，找间能坐35人的实验室，连用两小时，推荐一个。"},{"type":"ai","content":"","tool_calls":[{"name":"recommend_reservation_slots","args":{"resource_type":"lab","reservation_date":"2026-12-18","duration_minutes":120,"min_capacity":35,"earliest_start":"14:00","latest_end":"18:00","limit":1},"id":"p1","type":"tool_call"}]},{"type":"tool","content":"{\"resource_type\": \"lab\", \"date\": \"2026-12-18\", \"duration_minutes\": 120, \"total_candidates\": 3, \"recommendations\": [{\"rank\": 1, \"lab_id\": 6, \"lab_name\": \"物联网实验室\", \"location\": \"A206\", \"capacity\": 36, \"open_time\": \"09:00\", \"close_time\": \"20:00\", \"date\": \"2026-12-18\", \"start_time\": \"14:00\", \"end_time\": \"16:00\", \"match_reason\": \"容纳 36 人（满足 ≥35 人需求）；当天已有 1 条占用，本时段空闲\", \"min_capacity\": 35}], \"message\": \"共找到 3 个可用方案，已按匹配度精选前 1 个。\"}","name":"recommend_reservation_slots","tool_call_id":"p1","status":"success"},{"type":"ai","content":"推荐物联网实验室，14:00–16:00。","tool_calls":[]}],"graph_input":{"messages":[{"role":"user","content":"12月18日14点到18点，找间能坐35人的实验室，连用两小时，推荐一个。"}],"user_id":23,"user_memory":{"userId":23,"enabled":true,"autoLearn":true,"preferredLab":null,"preferredEquipment":null,"preferredPeriod":null,"usualDuration":null,"defaultRemark":null,"customNotes":null,"hasPreferences":false,"updateTime":null},"outbox_notices":[],"active_draft":null},"graph_config":{"configurable":{"thread_id":"u23_057f9e1daf9f"},"recursion_limit":24},"state":{"user_id":23,"active_task":{"type":"reservation_planning","stage":"recommendations_ready","count":1},"active_draft":null,"constraints":{"resource_type":"lab","reservation_date":"2026-12-18","duration_minutes":120,"min_capacity":35,"earliest_start":"14:00","latest_end":"18:00","limit":1},"recommendations":[{"rank":1,"lab_id":6,"lab_name":"物联网实验室","location":"A206","capacity":36,"open_time":"09:00","close_time":"20:00","date":"2026-12-18","start_time":"14:00","end_time":"16:00","match_reason":"容纳 36 人（满足 ≥35 人需求）；当天已有 1 条占用，本时段空闲","min_capacity":35}]},"db":{"ai_messages":{"id":4,"role":"assistant","session_id":31,"draft_status":null,"reservation_draft_json":null,"cancellation_draft_json":null,"recommendations_json":"[{\"rank\": 1, \"lab_id\": 6, \"lab_name\": \"物联网实验室\", \"location\": \"A206\", \"capacity\": 36, \"open_time\": \"09:00\", \"close_time\": \"20:00\", \"date\": \"2026-12-18\", \"start_time\": \"14:00\", \"end_time\": \"16:00\", \"match_reason\": \"容纳 36 人（满足 ≥35 人需求）；当天已有 1 条占用，本时段空闲\", \"min_capacity\": 35}]"},"drafts":[],"reservations":[],"ai_checkpoint_outbox":[]}},"zero":{"path":"/api/ai/messages/4/select-recommendation","body":{"rank":0},"http":422,"result":{"code":422,"message":"请求参数校验错误","data":null}},"missing":{"path":"/api/ai/messages/4/select-recommendation","body":{"rank":2},"http":200,"result":{"code":404,"message":"未找到序号为 2 的推荐方案","data":null}},"badType":{"path":"/api/ai/messages/4/select-recommendation","body":{"rank":"第一个"},"http":422,"result":{"code":422,"message":"请求参数校验错误","data":null}},"long":{"path":"/api/ai/messages/4/select-recommendation","body":{"rank":1,"remark":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"http":422,"result":{"code":422,"message":"请求参数校验错误","data":null}},"pick":{"path":"/api/ai/messages/4/select-recommendation","body":{"rank":1,"remark":""},"http":200,"result":{"code":200,"message":"已生成待确认预约卡片，请核对后提交","data":{"messageId":5,"reservationDraft":{"lab_id":6,"lab_name":"物联网实验室","equipment_id":null,"date":"2026-12-18","start_time":"14:00","end_time":"16:00","remark":"","min_capacity":35},"message":{"id":5,"role":"assistant","content":"已为你选中推荐方案 1，并实时核验当前可用，整理待确认资料如下：\n- 实验室：物联网实验室\n- 类型：仅预约实验室\n- 日期：2026-12-18\n- 时段：14:00–16:00\n- 备注：无\n\n当前预约**尚未提交**，请核对下方卡片后点击「确认提交」。","sources":[],"toolSteps":[],"reservationDraft":{"lab_id":6,"lab_name":"物联网实验室","equipment_id":null,"date":"2026-12-18","start_time":"14:00","end_time":"16:00","remark":"","min_capacity":35},"cancellationDraft":null,"recommendations":[],"draftStatus":"pending","createTime":"2026-12-14T14:08:04.037152"},"checkpointSynced":true}},"db":{"ai_messages":{"id":5,"role":"assistant","session_id":31,"draft_status":"pending","reservation_draft_json":"{\"lab_id\": 6, \"lab_name\": \"物联网实验室\", \"equipment_id\": null, \"date\": \"2026-12-18\", \"start_time\": \"14:00\", \"end_time\": \"16:00\", \"remark\": \"\", \"min_capacity\": 35}","cancellation_draft_json":null,"recommendations_json":null},"drafts":[{"id":5,"draft_status":"pending"}],"reservations":[],"ai_checkpoint_outbox":[]}},"edit":{"path":"/api/ai/chat/stream","body":{"session_id":31,"message":"往后推半小时。"},"http":200,"events":[{"type":"status","message":"正在处理..."},{"type":"tool_start","id":"01a2732a-55ce-70c4-a8e5-898baa1abaae","label":"更新当前预约草稿","message":"正在更新当前预约草稿..."},{"type":"tool_end","id":"01a2732a-55ce-70c4-a8e5-898baa1abaae","label":"更新当前预约草稿","message":"更新当前预约草稿已返回"},{"type":"token","content":"已改到 14:30–16:30，"},{"type":"token","content":"请确认。"},{"type":"done","traceId":"2d9c2bb0126d450c","content":"已改到 14:30–16:30，请确认。","sources":[],"toolSteps":["更新当前预约草稿:完成"],"reservationDraft":{"lab_id":6,"lab_name":"物联网实验室","equipment_id":null,"date":"2026-12-18","start_time":"14:30","end_time":"16:30","remark":"","min_capacity":35},"cancellationDraft":null,"recommendations":[],"sessionId":31,"sessionTitle":"12月18日物联网实验室几点被占用了？","messageId":7}],"models":[["system","human","ai","human","ai","ai","human"],["system","human","ai","human","ai","ai","human","ai","tool"]],"turn":[{"type":"human","content":"往后推半小时。"},{"type":"ai","content":"","tool_calls":[{"name":"update_active_reservation_draft","args":{"shift_minutes":30},"id":"e1","type":"tool_call"}]},{"type":"tool","content":"{\"reservationDraft\": {\"lab_id\": 6, \"lab_name\": \"物联网实验室\", \"equipment_id\": null, \"date\": \"2026-12-18\", \"start_time\": \"14:30\", \"end_time\": \"16:30\", \"remark\": \"\", \"min_capacity\": 35}, \"message\": \"已实时复核并更新待确认预约草稿，请用户核对卡片后点击确认提交。\"}","name":"update_active_reservation_draft","tool_call_id":"e1","status":"success"},{"type":"ai","content":"已改到 14:30–16:30，请确认。","tool_calls":[]}],"graph_input":{"messages":[{"role":"user","content":"往后推半小时。"}],"user_id":23,"user_memory":{"userId":23,"enabled":true,"autoLearn":true,"preferredLab":null,"preferredEquipment":null,"preferredPeriod":null,"usualDuration":null,"defaultRemark":null,"customNotes":null,"hasPreferences":false,"updateTime":null},"outbox_notices":[],"active_draft":{"draft_type":"reservation","lab_id":6,"lab_name":"物联网实验室","equipment_id":null,"date":"2026-12-18","start_time":"14:00","end_time":"16:00","remark":"","min_capacity":35},"active_task":{"type":"reservation_booking","stage":"draft_pending","draft_message_id":5}},"graph_config":{"configurable":{"thread_id":"u23_057f9e1daf9f"},"recursion_limit":24},"state":{"user_id":23,"active_task":{"type":"reservation_booking","stage":"draft_pending"},"active_draft":{"draft_type":"reservation","lab_id":6,"lab_name":"物联网实验室","equipment_id":null,"date":"2026-12-18","start_time":"14:30","end_time":"16:30","remark":"","min_capacity":35},"constraints":{"resource_type":"lab","reservation_date":"2026-12-18","duration_minutes":120,"min_capacity":35,"earliest_start":"14:00","latest_end":"18:00","limit":1},"recommendations":[{"rank":1,"lab_id":6,"lab_name":"物联网实验室","location":"A206","capacity":36,"open_time":"09:00","close_time":"20:00","date":"2026-12-18","start_time":"14:00","end_time":"16:00","match_reason":"容纳 36 人（满足 ≥35 人需求）；当天已有 1 条占用，本时段空闲","min_capacity":35}]},"db":{"ai_messages":{"id":7,"role":"assistant","session_id":31,"draft_status":"pending","reservation_draft_json":"{\"lab_id\": 6, \"lab_name\": \"物联网实验室\", \"equipment_id\": null, \"date\": \"2026-12-18\", \"start_time\": \"14:30\", \"end_time\": \"16:30\", \"remark\": \"\", \"min_capacity\": 35}","cancellation_draft_json":null,"recommendations_json":null},"drafts":[{"id":5,"draft_status":"superseded"},{"id":7,"draft_status":"pending"}],"reservations":[],"ai_checkpoint_outbox":[]}},"stale":{"path":"/api/ai/messages/5/confirm-draft","body":null,"http":200,"result":{"code":400,"message":"该草稿已被更新后的新方案替代，请确认最新的预约卡片","data":null}},"shrunk":{"path":"/api/ai/messages/7/confirm-draft","body":null,"http":200,"result":{"code":400,"message":"该实验室当前容纳人数（10人）已不满足最低 35 人要求，请重新规划","data":null},"db":{"ai_messages":{"id":7,"role":"assistant","session_id":31,"draft_status":"pending","reservation_draft_json":"{\"lab_id\": 6, \"lab_name\": \"物联网实验室\", \"equipment_id\": null, \"date\": \"2026-12-18\", \"start_time\": \"14:30\", \"end_time\": \"16:30\", \"remark\": \"\", \"min_capacity\": 35}","cancellation_draft_json":null,"recommendations_json":null},"drafts":[{"id":5,"draft_status":"superseded"},{"id":7,"draft_status":"pending"}],"reservations":[],"ai_checkpoint_outbox":[]}},"confirm":{"path":"/api/ai/messages/7/confirm-draft","body":null,"http":200,"result":{"code":200,"message":"预约提交成功，请等待审核","data":{"draftStatus":"confirmed","idempotent":false,"receipt":"预约提交成功，预约编号：42。\n实验室：物联网实验室\n日期：2026-12-18\n时段：14:30 至 16:30\n状态：待审核。可以到“我的预约”中查看。","receiptMessageId":8,"reservation":{"id":42,"status":0,"statusName":"待审核","date":"2026-12-18","startTime":"14:30","endTime":"16:30","labId":6,"labName":"物联网实验室","equipmentId":null,"equipmentName":null},"checkpointSynced":true}},"db":{"ai_messages":{"id":8,"role":"assistant","session_id":31,"draft_status":null,"reservation_draft_json":null,"cancellation_draft_json":null,"recommendations_json":null},"drafts":[{"id":5,"draft_status":"superseded"},{"id":7,"draft_status":"confirmed"}],"reservations":[{"id":42,"user_id":23,"lab_id":6,"equipment_id":null,"date":"2026-12-18","start_time":"14:30","end_time":"16:30","remark":"","status":0}],"ai_checkpoint_outbox":[{"id":1,"source_message_id":7,"reservation_id":42,"receipt_message_id":8,"synced":1}]}},"retry":{"path":"/api/ai/messages/7/confirm-draft","body":null,"http":200,"result":{"code":200,"message":"操作已确认（幂等返回）","data":{"draftStatus":"confirmed","idempotent":true,"receipt":"预约提交成功，预约编号：42。\n实验室：物联网实验室\n日期：2026-12-18\n时段：14:30 至 16:30\n状态：待审核。可以到“我的预约”中查看。","receiptMessageId":8,"reservation":{"id":42,"status":0,"statusName":"待审核","date":"2026-12-18","startTime":"14:30","endTime":"16:30","labId":6,"labName":"物联网实验室","equipmentId":null,"equipmentName":null},"checkpointSynced":true}},"db":{"ai_messages":{"id":8,"role":"assistant","session_id":31,"draft_status":null,"reservation_draft_json":null,"cancellation_draft_json":null,"recommendations_json":null},"drafts":[{"id":5,"draft_status":"superseded"},{"id":7,"draft_status":"confirmed"}],"reservations":[{"id":42,"user_id":23,"lab_id":6,"equipment_id":null,"date":"2026-12-18","start_time":"14:30","end_time":"16:30","remark":"","status":0}],"ai_checkpoint_outbox":[{"id":1,"source_message_id":7,"reservation_id":42,"receipt_message_id":8,"synced":1}]}},"cancel":{"path":"/api/ai/chat/stream","body":{"session_id":31,"message":"帮我取消编号 42 的预约。"},"http":200,"events":[{"type":"status","message":"正在处理..."},{"type":"tool_start","id":"01a2732a-55f9-775c-a27c-38b6533172b8","label":"准备取消预约","message":"正在准备取消预约..."},{"type":"tool_end","id":"01a2732a-55f9-775c-a27c-38b6533172b8","label":"准备取消预约","message":"准备取消预约已返回"},{"type":"token","content":"请核对这条预约，"},{"type":"token","content":"确认后才会取消。"},{"type":"done","traceId":"765d701aaf184df8","content":"请核对这条预约，确认后才会取消。","sources":[],"toolSteps":["准备取消预约:完成"],"reservationDraft":null,"cancellationDraft":{"reservation_id":42,"lab_name":"物联网实验室","equipment_name":null,"date":"2026-12-18","start_time":"14:30","end_time":"16:30","status":0,"status_name":"待审核"},"recommendations":[],"sessionId":31,"sessionTitle":"12月18日物联网实验室几点被占用了？","messageId":10}],"models":[["system","human","ai","human","ai","ai","human","ai","ai","human"],["system","human","ai","human","ai","ai","human","ai","ai","human","ai","tool"]],"turn":[{"type":"human","content":"帮我取消编号 42 的预约。"},{"type":"ai","content":"","tool_calls":[{"name":"prepare_cancel_reservation","args":{"reservation_id":42},"id":"x1","type":"tool_call"}]},{"type":"tool","content":"{\"cancellationDraft\": {\"reservation_id\": 42, \"lab_name\": \"物联网实验室\", \"equipment_name\": null, \"date\": \"2026-12-18\", \"start_time\": \"14:30\", \"end_time\": \"16:30\", \"status\": 0, \"status_name\": \"待审核\"}, \"message\": \"请用户核对取消确认卡片，当前尚未取消预约。\"}","name":"prepare_cancel_reservation","tool_call_id":"x1","status":"success"},{"type":"ai","content":"请核对这条预约，确认后才会取消。","tool_calls":[]}],"graph_input":{"messages":[{"role":"user","content":"帮我取消编号 42 的预约。"}],"user_id":23,"user_memory":{"userId":23,"enabled":true,"autoLearn":true,"preferredLab":"物联网实验室","preferredEquipment":null,"preferredPeriod":"下午(14:30-16:30)","usualDuration":120,"defaultRemark":null,"customNotes":null,"hasPreferences":true,"updateTime":"2026-12-14T14:08:04.072238"},"outbox_notices":[],"active_draft":null},"graph_config":{"configurable":{"thread_id":"u23_057f9e1daf9f"},"recursion_limit":24},"state":{"user_id":23,"active_task":{"type":"reservation_cancellation","stage":"draft_pending"},"active_draft":{"draft_type":"cancellation","reservation_id":42,"lab_name":"物联网实验室","equipment_name":null,"date":"2026-12-18","start_time":"14:30","end_time":"16:30","status":0,"status_name":"待审核"},"constraints":{"resource_type":"lab","reservation_date":"2026-12-18","duration_minutes":120,"min_capacity":35,"earliest_start":"14:00","latest_end":"18:00","limit":1},"recommendations":[{"rank":1,"lab_id":6,"lab_name":"物联网实验室","location":"A206","capacity":36,"open_time":"09:00","close_time":"20:00","date":"2026-12-18","start_time":"14:00","end_time":"16:00","match_reason":"容纳 36 人（满足 ≥35 人需求）；当天已有 1 条占用，本时段空闲","min_capacity":35}]},"db":{"ai_messages":{"id":10,"role":"assistant","session_id":31,"draft_status":"pending","reservation_draft_json":null,"cancellation_draft_json":"{\"reservation_id\": 42, \"lab_name\": \"物联网实验室\", \"equipment_name\": null, \"date\": \"2026-12-18\", \"start_time\": \"14:30\", \"end_time\": \"16:30\", \"status\": 0, \"status_name\": \"待审核\"}","recommendations_json":null},"drafts":[{"id":5,"draft_status":"superseded"},{"id":7,"draft_status":"confirmed"},{"id":10,"draft_status":"pending"}],"reservations":[{"id":42,"user_id":23,"lab_id":6,"equipment_id":null,"date":"2026-12-18","start_time":"14:30","end_time":"16:30","remark":"","status":0}],"ai_checkpoint_outbox":[{"id":1,"source_message_id":7,"reservation_id":42,"receipt_message_id":8,"synced":1}]}},"cancelled":{"path":"/api/ai/messages/10/confirm-draft","body":null,"http":200,"result":{"code":200,"message":"预约已取消","data":{"draftStatus":"confirmed","idempotent":false,"receipt":"预约编号：42 已取消。\n实验室：物联网实验室\n日期：2026-12-18\n时段：14:30 至 16:30\n状态：已取消。可以到“我的预约”中查看。","receiptMessageId":11,"reservation":{"id":42,"status":3,"statusName":"已取消","date":"2026-12-18","startTime":"14:30","endTime":"16:30","labId":6,"labName":"物联网实验室","equipmentId":null,"equipmentName":null},"checkpointSynced":true}},"db":{"ai_messages":{"id":11,"role":"assistant","session_id":31,"draft_status":null,"reservation_draft_json":null,"cancellation_draft_json":null,"recommendations_json":null},"drafts":[{"id":5,"draft_status":"superseded"},{"id":7,"draft_status":"confirmed"},{"id":10,"draft_status":"confirmed"}],"reservations":[{"id":42,"user_id":23,"lab_id":6,"equipment_id":null,"date":"2026-12-18","start_time":"14:30","end_time":"16:30","remark":"","status":3}],"ai_checkpoint_outbox":[{"id":1,"source_message_id":7,"reservation_id":42,"receipt_message_id":8,"synced":1},{"id":2,"source_message_id":10,"reservation_id":42,"receipt_message_id":11,"synced":1}]}},"empty":{"path":"/api/ai/chat/stream","body":{"message":""},"http":422,"result":{"code":422,"message":"请求参数校验错误","data":null}},"spaces":{"path":"/api/ai/chat/stream","body":{"message":"   "},"http":200,"events":[{"type":"error","message":"消息内容不能为空"}],"models":[]},"string":{"path":"/api/ai/messages/4/select-recommendation","body":{"rank":"1"},"http":200,"result":{"code":200,"message":"已生成待确认预约卡片，请核对后提交","data":{"messageId":12,"reservationDraft":{"lab_id":6,"lab_name":"物联网实验室","equipment_id":null,"date":"2026-12-18","start_time":"14:00","end_time":"16:00","remark":"","min_capacity":35},"message":{"id":12,"role":"assistant","content":"已为你选中推荐方案 1，并实时核验当前可用，整理待确认资料如下：\n- 实验室：物联网实验室\n- 类型：仅预约实验室\n- 日期：2026-12-18\n- 时段：14:00–16:00\n- 备注：无\n\n当前预约**尚未提交**，请核对下方卡片后点击「确认提交」。","sources":[],"toolSteps":[],"reservationDraft":{"lab_id":6,"lab_name":"物联网实验室","equipment_id":null,"date":"2026-12-18","start_time":"14:00","end_time":"16:00","remark":"","min_capacity":35},"cancellationDraft":null,"recommendations":[],"draftStatus":"pending","createTime":"2026-12-14T14:08:04.119380"},"checkpointSynced":true}}},"nonumber":{"path":"/api/ai/messages/4/select-recommendation","body":{},"http":422,"result":{"code":422,"message":"请求参数校验错误","data":null}},"badmessage":{"path":"/api/ai/chat/stream","body":{"message":123},"http":422,"result":{"code":422,"message":"请求参数校验错误","data":null}},"deadSession":{"path":"/api/ai/chat/stream","body":{"message":"你好","session_id":9001},"http":200,"events":[{"type":"error","message":"会话不存在或无权访问"}],"models":[]},"guard":{"path":"/api/ai/chat/stream","body":{"message":"查物联网实验室的占用"},"http":200,"events":[{"type":"status","message":"正在处理..."},{"type":"token","content":"需要先确认房间。"},{"type":"done","traceId":"8c5776029d1a4649","content":"需要先确认房间。","sources":[],"toolSteps":["查询实验室占用时段:未完成"],"reservationDraft":null,"cancellationDraft":null,"recommendations":[],"sessionId":32,"sessionTitle":"查物联网实验室的占用","messageId":14}],"models":[["system","human"],["system","human","ai","tool"]],"turn":[{"type":"human","content":"查物联网实验室的占用"},{"type":"ai","content":"","tool_calls":[{"name":"get_lab_booked_slots","args":{"lab_id":6,"reservation_date":"2026-12-18"},"id":"g1","type":"tool_call"}]},{"type":"tool","content":"{\"error\": \"lab_id 尚未通过本轮查询核实，未执行此查询。\", \"next_step\": \"请根据用户对话中的名称调用 search_open_labs，从查询结果取得真实 lab_id 后再重试，不要猜测ID。\"}","name":"get_lab_booked_slots","tool_call_id":"g1","status":"error"},{"type":"ai","content":"需要先确认房间。","tool_calls":[]}],"graph_input":{"messages":[{"role":"user","content":"查物联网实验室的占用"}],"user_id":23,"user_memory":{"userId":23,"enabled":true,"autoLearn":true,"preferredLab":"物联网实验室","preferredEquipment":null,"preferredPeriod":"下午(14:30-16:30)","usualDuration":120,"defaultRemark":null,"customNotes":null,"hasPreferences":true,"updateTime":"2026-12-14T14:08:04.072238"},"outbox_notices":[],"active_draft":null},"graph_config":{"configurable":{"thread_id":"u23_569d37c308fa"},"recursion_limit":24},"state":{"user_id":23,"active_task":null,"active_draft":null,"constraints":null,"recommendations":null}},"tooltype":{"path":"/api/ai/chat/stream","body":{"message":"想约两小时"},"http":200,"events":[{"type":"status","message":"正在处理..."},{"type":"tool_start","id":"01a2732a-5631-76f3-9488-7dbcb9452cd9","label":"智能规划可用预约方案","message":"正在智能规划可用预约方案..."},{"type":"tool_end","id":"01a2732a-5631-76f3-9488-7dbcb9452cd9","label":"智能规划可用预约方案","message":"智能规划可用预约方案执行异常"},{"type":"token","content":"时长格式有误。"},{"type":"done","traceId":"2ee17f11875e4b3e","content":"时长格式有误。","sources":[],"toolSteps":["智能规划可用预约方案:未完成"],"reservationDraft":null,"cancellationDraft":null,"recommendations":[],"sessionId":33,"sessionTitle":"想约两小时","messageId":16}],"models":[["system","human"],["system","human","ai","tool"]],"turn":[{"type":"human","content":"想约两小时"},{"type":"ai","content":"","tool_calls":[{"name":"recommend_reservation_slots","args":{"resource_type":"lab","reservation_date":"2026-12-18","duration_minutes":"两小时"},"id":"b1","type":"tool_call"}]},{"type":"tool","content":"数据查询暂时不可用，请稍后重试。","name":"recommend_reservation_slots","tool_call_id":"b1","status":"error"},{"type":"ai","content":"时长格式有误。","tool_calls":[]}],"graph_input":{"messages":[{"role":"user","content":"想约两小时"}],"user_id":23,"user_memory":{"userId":23,"enabled":true,"autoLearn":true,"preferredLab":"物联网实验室","preferredEquipment":null,"preferredPeriod":"下午(14:30-16:30)","usualDuration":120,"defaultRemark":null,"customNotes":null,"hasPreferences":true,"updateTime":"2026-12-14T14:08:04.072238"},"outbox_notices":[],"active_draft":null},"graph_config":{"configurable":{"thread_id":"u23_c4d4ab4bba6d"},"recursion_limit":24},"state":{"user_id":23,"active_task":null,"active_draft":null,"constraints":null,"recommendations":null}},"tooshort":{"path":"/api/ai/chat/stream","body":{"message":"找一间可以预约十分钟的实验室。"},"http":200,"events":[{"type":"status","message":"正在处理..."},{"type":"tool_start","id":"01a2732a-563e-7051-a04f-475ce61c702c","label":"智能规划可用预约方案","message":"正在智能规划可用预约方案..."},{"type":"tool_end","id":"01a2732a-563e-7051-a04f-475ce61c702c","label":"智能规划可用预约方案","message":"智能规划可用预约方案已返回"},{"type":"token","content":"单次规划至少 30 分钟。"},{"type":"done","traceId":"c9ecd634fca64e57","content":"单次规划至少 30 分钟。","sources":[],"toolSteps":["智能规划可用预约方案:未完成"],"reservationDraft":null,"cancellationDraft":null,"recommendations":[],"sessionId":34,"sessionTitle":"找一间可以预约十分钟的实验室。","messageId":18}],"models":[["system","human"],["system","human","ai","tool"]],"turn":[{"type":"human","content":"找一间可以预约十分钟的实验室。"},{"type":"ai","content":"","tool_calls":[{"name":"recommend_reservation_slots","args":{"resource_type":"lab","reservation_date":"2026-12-18","duration_minutes":10},"id":"b2","type":"tool_call"}]},{"type":"tool","content":"{\"error\": \"单次规划时长需在 30 分钟到 480 分钟（8 小时）之间\"}","name":"recommend_reservation_slots","tool_call_id":"b2","status":"success"},{"type":"ai","content":"单次规划至少 30 分钟。","tool_calls":[]}],"graph_input":{"messages":[{"role":"user","content":"找一间可以预约十分钟的实验室。"}],"user_id":23,"user_memory":{"userId":23,"enabled":true,"autoLearn":true,"preferredLab":"物联网实验室","preferredEquipment":null,"preferredPeriod":"下午(14:30-16:30)","usualDuration":120,"defaultRemark":null,"customNotes":null,"hasPreferences":true,"updateTime":"2026-12-14T14:08:04.072238"},"outbox_notices":[],"active_draft":null},"graph_config":{"configurable":{"thread_id":"u23_bf1eb2ffcf11"},"recursion_limit":24},"state":{"user_id":23,"active_task":null,"active_draft":null,"constraints":null,"recommendations":null}}}</script>
+<script>
+const $=id=>document.getElementById(id)
+const d=JSON.parse($('capture').textContent)
+const {query:q,plan:p,pick:k,edit:e,confirm:f,cancel:c,cancelled:x}=d
+const done=o=>o.events.at(-1)
+const parsed=(o,i=2)=>JSON.parse(o.turn[i].content)
+const arg=(o,i=1)=>o.turn[i].tool_calls[0]
+const req=o=>'POST '+o.path+(o.body?'\n\n'+JSON.stringify(o.body,null,2):'\n\n（没有请求体）')
+const take=(obj,...keys)=>Object.fromEntries(keys.map(key=>[key,obj[key]]))
+const lines=events=>events.map(item=>'data:'+JSON.stringify(item)).join('\n\n')+'\n\n'
+const received=q.models.map((m,i)=>'第 '+(i+1)+' 次   '+m.join(' → ')).join('\n\n')
+const input=(o)=>take(o.graph_input,'messages','user_id','active_draft')
+const plan=done(p).recommendations[0]
+const confirmView=o=>({code:o.result.code,data:take(o.result.data,'draftStatus','idempotent','reservation')})
+const chapters=[
+['01　查占用',[
+['发消息',q,'网页只有一句话，服务器怎么知道是谁？','用测试账号登录后，在新对话里问一次。网页把消息放在请求体，把登录凭证单独放在请求头。','聊天页 → 后端接口 → Agent','网页发出的 HTTP 请求 · 凭证省略',req(q),'交给 Agent 的 Python 字典 · 节选',input(q),
+'message → messages[0].content。原文没有变，外面多了一层列表，role 表示这句话由谁说。user_id 由后端根据凭证查得。','后端检查登录凭证和用户状态。message 传入时要求是 1 到 4000 个字符的字符串。首次没有 session_id，后端新建了会话 31。','backend/app/api/ai_chat.py:44',['message','content','user_id']],
+['找房间',q,'模型第一次回复，为什么正文是空的？','模型收到系统说明和用户问题。它可以先请程序做一件事。此处它选择按名字查开放的实验室。','第 1 次模型调用 → 工具执行器 → 查实验室','模型输出 · AIMessage',q.turn[1],'工具结果 · 已展开 content',parsed(q),
+'看 tool_calls[0]。name 指出调用哪个函数，args 给出参数。函数查房间表后返回一个列表，第一间房的 id 是 6。','查询函数只取开放的房间。q1 是这次调用的编号，后面的工具消息用 tool_call_id = q1 回应它。','backend/app/ai_tools.py:26',['name','keyword','id','q1']],
+['接上编号',q,'第二个工具的 lab_id 从哪里来？','程序把第一条工具结果放回消息列表，再让模型处理。模型从结果中取出 6，结合原问题中的日期，提出下一次调用。','第一条工具结果 → 第 2 次模型调用 → 查占用','ToolMessage · content 是字符串',q.turn[2],'模型提出的第二次调用',arg(q,3),
+'把左边 content 解析后，labs[0].id 的 6 就成了右边 args.lab_id 的 6。日期由模型结合系统里提供的当前日期写成字符串。','后端会查本轮之前的工具结果，核对 lab_id 是否有来源。跳过查询直接填 6，即使房间存在也会被拦截。可在第 4 个案例试试看。','backend/app/ai/agent.py:154',['id','lab_id','q1','q2','tool_call_id']],
+['组织回答',q,'模型怎么知道该停了？','占用查询找到测试库里一条有效的房间预约。程序把它作为 q2 的结果加入对话，再次调用模型。','时段查询 → 第 3 次模型调用 → 本轮结束','第二次工具返回的内容',parsed(q,4),'最后一条模型消息',q.turn[5],
+'booked_slots 里的起止时间进入最终回答。这次 tool_calls 为空，所以本轮停止调用工具。','这里查的是仅预约房间的有效记录。前两次调用的指令和结果都保留在当轮上下文里，展开下方记录看每次多了哪些消息。','backend/app/ai/agent.py:445',['booked_slots','tool_calls','10:00','12:00']],
+['回到网页',q,'用户只问了一句，为什么会有三次模型调用？','每次拿到新结果，程序都会让模型再决定要不要查。左侧每一行是一次调用收到的消息类型。右侧是网页看到的最后几条事件。','Agent → 后端事件流 → 网页','system 规则 · human 用户 · ai 模型 · tool 结果',received,'SSE 末尾三帧 · 空行分隔',lines(q.events.slice(-3)),
+'token 把回答一段段送到页面。done 带完整回答、会话号 31 和回答消息号 2。这里没有预约草稿。','done 代表这轮对话结束。网页用 sessionId 保存当前会话，下次会把它写成 session_id 发回。','frontend/src/utils/streamRequest.js:49',['sessionId','messageId','tool','done','token']]
+]],
+['02　推荐并改时间',[
+['把话拆成条件',p,'“35 人、两小时”到了程序里长什么样？','网页只发了新的一句话和会话号。后端用 31 找到对话，恢复之前的状态，并把本轮消息交给模型。','网页 → 模型 → 预约规划工具','下一轮请求',p.body,'模型选的函数和参数',arg(p),
+'35 人 → min_capacity: 35。两小时 → duration_minutes: 120。只推荐一个 → limit: 1。数字没有引号，日期和时刻有引号。','模型负责理解用语。程序检查日期、开始与结束顺序、规划时长 30–480 分钟等。数字类型正确，也可能不符合业务规则。','backend/app/services/reservation_planner.py:175',['session_id','min_capacity','duration_minutes','limit','35','120']],
+['生成推荐卡',p,'网页如何知道要显示哪张卡片？','工具函数查库后计算可用时间。它找到三个候选，按要求只返回一个。后端解析工具结果，从中取出 recommendations，同时取模型最后一次回复作为 content。','规划函数 → 后端整理结果 → 网页','工具结果 · 节选',{total_candidates:parsed(p).total_candidates,recommendations:[take(plan,'rank','lab_id','capacity','min_capacity','start_time','end_time')]},'done 事件 · 节选',take(done(p),'type','content','messageId','recommendations'),
+'文字用来阅读，数组用来渲染卡片。网页直接用 recommendations[0]，无需从“推荐物联网实验室”这句中文里猜编号。','rank=1 是这条消息内的排序，lab_id=6 才是房间。整份推荐以 JSON 文本保存在 ai_messages 第 4 条的 recommendations_json 字段。','backend/app/ai/agent.py:569',['messageId','rank','lab_id','recommendations']],
+['点选方案',k,'点方案时，怎么只传一个序号就够了？','这次没有模型调用。地址中的 4 指向推荐消息，正文中的 1 表示选择该消息里的第一个方案。后端从已保存的列表取回原方案。','网页按钮 → 按消息查推荐 → 保存草稿','网页请求',req(k),'接口响应 · data 节选',take(k.result.data,'messageId','reservationDraft'),
+'消息 4 + 序号 1 → 房间 6 → 新的草稿消息 5。后端把草稿保存在聊天消息表中，预约表还没有新增记录。','先检查消息属于当前用户，再检查该方案存在，重新查房间、容量和时段。rank 合法范围是 1 到 20，具体有几个方案取决于这条消息。','backend/app/api/ai_drafts.py:354',['rank','messageId','lab_id','min_capacity']],
+['推后半小时',e,'你没再说房间和时间，它怎么知道改什么？','网页发送的是左侧最上面的两个字段。后端查回当前待确认的草稿，补进 Agent 状态。模型收到草稿摘要，选择把时间平移 30 分钟。','会话 31 → 草稿 5 → 修改工具 → 草稿 7','网页请求 ＋ 后端补入的草稿',JSON.stringify(e.body,null,2)+'\n\n后端另行取回 active_draft\n'+JSON.stringify(e.graph_input.active_draft,null,2),'模型的调用 ＋ 网页收到的结果',JSON.stringify(arg(e),null,2)+'\n\ndone 事件节选\n'+JSON.stringify(take(done(e),'messageId','reservationDraft'),null,2),
+'14:00 → 14:30，16:00 → 16:30。模型只传 shift_minutes，Python 读取旧草稿，算新时间，再复核。房间 6 和最低 35 人都保留下来。','开始和结束时间都要在当天，修改后仍须满足开放时间和冲突规则。旧草稿 5 失效，新草稿 7 等待确认。','backend/app/ai_tools.py:516',['shift_minutes','start_time','end_time','messageId','min_capacity']],
+['看数据库',e,'网页上的对象，保存时为什么多了反斜杠？','后端将草稿字典用 json.dumps 转成一段文本，存入消息表的文本列。读回时再用 json.loads 还原。','Python 字典 → JSON 文本列 → 下次读回字典','网页中的 reservationDraft',done(e).reservationDraft,'数据库 · 节选',{ai_messages:e.db.ai_messages,草稿状态:e.db.drafts,本次新增预约:e.db.reservations},
+'右边展示的是把数据库行再写成 JSON 的样子。引号前的反斜杠用于表示内层引号。字段存的仍是一段可以解析的 JSON 文本。','pending 是这条消息里的草稿等待你确认。superseded 表示旧草稿被替代。两张草稿合计新增 0 条预约。','backend/app/services/ai_session_service.py:106',['reservation_draft_json','pending','superseded']]
+]],
+['03　提交与取消',[
+['最后复核',d.shrunk,'确认按钮没传房间和时间，后端相信谁？','网页只提交草稿消息号。后端取回 7 号消息保存的内容，重新检查。这里先把测试房间容量从 36 改成 10，看看会发生什么。','确认 7 → 查原草稿 → 查当前容量 → 拒绝','请求及复核用的两个值',req(d.shrunk)+'\n\n草稿 min_capacity = 35\n房间 capacity = 10','HTTP 200 · 响应正文',d.shrunk.result,
+'数字和类型都合法，10 却小于 35。业务返回 code=400，预约表仍然没有新增记录。','这个项目把 BusinessException 包装在 HTTP 200 的 JSON 里。网页还要检查正文 code，不能只看 HTTP 状态。','backend/app/services/reservation_service.py:90',['code','35','10']],
+['写入预约',f,'恢复到 36 人，哪几个字段进入了预约表？','在隔离库恢复容量后，再次提交相同请求。这次校验通过，后端把账号、房间和时段写入预约表，并把草稿记为已确认。','确认消息 7 → 新建预约 42 → 生成回执 8','数据库 reservations · 选取字段',f.db.reservations[0],'HTTP 200 · 返回网页的 JSON 节选',confirmView(f),
+'库里的 lab_id、start_time 在响应里写作 labId、startTime。status=0 表示待审核。draftStatus=confirmed 只说明你确认了这张草稿。','user_id 来自登录身份。min_capacity 用于提交前校验，这里没有把它写入正式预约表。后端把预约、回执和待同步记录一起提交。','backend/app/api/ai_drafts.py:140',['status','draftStatus','lab_id','labId','start_time','startTime','42']],
+['再点一次',d.retry,'如果网页重发了相同的确认请求呢？','后端发现这张草稿已确认，按原来的关联记录找回结果。这次不会再增加预约。','相同请求 → 找到已确认草稿 → 返回已有预约','第一次确认 · 返回字段',take(f.result.data,'idempotent','receiptMessageId','reservation'),'重发确认 · 返回字段',take(d.retry.result.data,'idempotent','receiptMessageId','reservation'),
+'idempotent 从 false 变为 true。两个结果都是预约 42、回执 8。可以重复请求，业务结果只产生一次。','回执和对话状态还需要同步。ai_checkpoint_outbox 保存了草稿消息号、预约号、回执号之间的关联，方便同步失败时重试。','backend/app/api/ai_drafts.py:77',['idempotent','42','receiptMessageId']],
+['提出取消',c,'“取消 42 号预约”这句话发出去就取消了吗？','模型选择准备取消的工具。它传预约号 42。工具从运行状态取得用户 23，只查这个人名下的这条预约。','聊天 → 核实本人预约 → 生成取消草稿','用户请求和模型调用',JSON.stringify(c.body,null,2)+'\n\n'+JSON.stringify(arg(c),null,2),'done 事件 · 节选',take(done(c),'messageId','cancellationDraft'),
+'42 是原预约，10 是新建的取消草稿消息。这时预约 42 的状态仍为 0。','只有待审核或已通过的本人预约可以准备取消。这里点“保留预约”会放弃取消草稿，预约仍在。','backend/app/ai_tools.py:375',['messageId','reservation_id','status','42']],
+['确认取消',x,'为什么取消和新建都叫 confirm-draft？','后端读 10 号消息，发现它保存的是取消草稿。于是更新原预约的状态。对比同一行在取消前后的样子。','确认消息 10 → 更新预约 42 → 生成回执 11','取消前 · reservations',c.db.reservations[0],'取消后 · reservations',x.db.reservations[0],
+'id 始终为 42，status 从 0 变成 3，表示已取消。没有删除这行，也没有新建另一条预约。','同一个确认接口根据草稿内容选择动作。展开下方记录，可以看到返回的 draftStatus 依然是 confirmed，而 reservation.statusName 已经是“已取消”。','backend/app/api/ai_drafts.py:188',['id','status']]
+]]]
+const errors=[
+['zero','序号 0','请求字段范围','rank 是整数，取值要在 1 到 20 之间。0 在进入选方案函数前被拒绝。','schemas/ai.py:28'],
+['missing','序号 2','检查具体方案','2 格式合法。这条推荐虽然算出三个候选，实际只发了一个，消息 4 里没有方案 2。','api/ai_drafts.py:378'],
+['string','文本 "1"','类型转换','这个接口允许把数字文本 "1" 转成整数 1。实际测试成功生成草稿。这次独立试验安排在主线取消之后。','schemas/ai.py:28'],
+['badType','文本 "第一个"','类型不符','无法转换成整数。自然语言可以写在聊天消息里，点击卡片时接口需要能转成整数的 rank。','schemas/ai.py:28'],
+['nonumber','缺少 rank','必填项','remark 有默认值，rank 没有。空对象缺少必填字段。','schemas/ai.py:28'],
+['long','501 个字符的备注','长度超限','备注最多 500 个字符。下面折叠显示输入，原始请求可在下方展开。','schemas/ai.py:28'],
+['empty','消息是空字符串','请求长度','空字符串长度为 0，发送到接口会得到 HTTP 422。真实聊天框还会先做一次本地检查。','schemas/ai.py:10'],
+['spaces','消息只有空格','去空格后的检查','三个空格满足原始长度限制。流开始后，后端去空格发现没有内容，发送 error 事件。直接请求接口可观察此差异。','api/ai_chat.py:68'],
+['badmessage','消息是数字 123','字段类型','message 要传字符串。数字 123 和字符串 "123" 在 JSON 中是不同的类型。','schemas/ai.py:10'],
+['deadSession','找不到会话 9001','归属与存在性','这个会话号是整数，但没有当前用户可读的对应会话。服务端通过事件返回错误。','services/ai_session_service.py:49'],
+['guard','没查房间就传 lab_id=6','工具参数的来源','即使 6 碰巧正确，也要先从本轮合法查询取得。执行器会生成带错误说明的工具消息，交给模型决定下一步。','ai/agent.py:154'],
+['tooltype','工具时长传“两小时”','工具字段类型','duration_minutes 要整数。错误发生在工具调用阶段，接口返回的最终回答由模型另行组织。这里工具只返回了通用错误。','ai_tools.py:449'],
+['tooshort','工具时长传 10','工具里的业务规则','10 是整数，能进入函数。规划要求 30 到 480 分钟。注意工具消息 status 是 success，content 里却有 error。后端同时检查这两处。','services/reservation_planner.py:185'],
+['stale','确认被替换的草稿 5','草稿状态','改时间后 7 才是当前草稿。即使旧请求完全符合格式，也不能提交 5。','api/ai_drafts.py:72'],
+['shrunk','35 人遇到 10 人的房间','数据已经变化','草稿仍然有效，但当前容量不足。后端按数据库里的最新条件检查。','services/reservation_service.py:90']
+]
+chapters.push(['04　试错与校验',errors.map(([key,label,where,explain,file])=>{
+ const item=d[key],tool=!!item.turn,flow=!!item.events
+ return [label,item,'这次在哪一步被检查？',explain,tool?'模型 → 工具执行器 → 工具消息 → 模型':'测试请求 → 后端 → 网页',
+ tool?'模型提出的工具调用':'发给接口的请求',tool?arg(item):key==='long'?'POST '+item.path+'\n\nrank = 1\nremark = 501 个字母 a':req(item),
+ tool?'返回模型的工具消息':('HTTP '+item.http+(flow?' · SSE 事件':' · JSON 正文')),tool?item.turn[2]:flow?lines(item.events):key==='string'?{code:item.result.code,message:item.result.message,data:{messageId:item.result.data.messageId}}:item.result,
+ '本次检查项 · '+where+'。'+(tool?'工具反馈给模型的内容和用户最终收到的回答可以不同。':flow?'连接已经建立，读取事件的 type 才能判断出错。':item.http===422?'请求尚未进入业务处理。':item.result.code===200?'本次请求通过检查。':'请求通过了格式检查，随后被业务逻辑拒绝。'),
+ '做个对照练习，依次选择“序号 0”和“序号 2”，再比较“消息是空字符串”和“消息只有空格”。','backend/app/'+file,['rank','code','type','error','status']]
+})])
+let ch=0,step=0
+const json=v=>typeof v==='string'?v:JSON.stringify(v,null,2)
+function put(el,value,terms){
+ const t=json(value)
+ el.replaceChildren()
+ let start=0
+ for(const m of t.matchAll(/"(?:[^"\\]|\\.)*"|\b\d+\b/g)){
+  const token=m[0]
+  if(!terms.includes(token.replace(/^"|"$/g,'')))continue
+  const mark=document.createElement('mark')
+  mark.textContent=token
+  el.append(t.slice(start,m.index),mark)
+  start=m.index+token.length
+ }
+ el.append(t.slice(start))
+}
+function addRecord(title,content){
+ const name=document.createElement('h3'),value=document.createElement('pre')
+ name.textContent=title
+ value.textContent=json(content)
+ $('records').append(name,value)
+}
+function record(o){
+ $('records').replaceChildren()
+ addRecord('① 请求 · 省略请求头',req(o))
+ if(o.graph_input){
+  addRecord('② 本轮开始时交给图的新增输入和配置 · 另按 thread_id 载入历史',{graph_input:o.graph_input,config:o.graph_config})
+  addRecord('③ 每次模型收到的消息类型 · 从上往下读',o.models)
+  addRecord('④ 本轮消息 · 按顺序截取框架中的字段',o.turn)
+  addRecord('⑤ 回答生成后图内的任务状态 · 节选',o.state)
+ }
+ addRecord('HTTP '+o.http+(o.events?' · 按收到的事件重新排版成 SSE 帧':' · JSON 响应'),o.events?lines(o.events):o.result)
+ if(o.db)addRecord('数据库快照 · 最近一条消息、草稿状态、本例新建的预约和同步记录，均节选字段',o.db)
+}
+function button(group,text,active,click){
+ const b=document.createElement('button')
+ b.textContent=text;b.setAttribute('aria-pressed',String(active))
+ b.onclick=click;$(group).append(b)
+}
+function show(a,b,refocus){
+ ch=a;step=b
+ const items=chapters[ch][1]
+ const [,o,title,intro,route,from,left,to,right,key,check,source,terms]=items[step]
+ $('cases').replaceChildren();$('tabs').replaceChildren()
+ chapters.forEach(([label],i)=>button('cases',label,i===ch,()=>show(i,0,'cases')))
+ $('errors').hidden=ch!==3
+ $('tabs').hidden=ch===3
+ if(ch!==3)items.forEach(([label],i)=>button('tabs',label,i===step,()=>show(ch,i,'tabs')))
+ else $('error').value=String(step)
+ const last=step===items.length-1
+ const text={question:title,intro,route,from,to,key,check,src:'源码　'+source,pos:(step+1)+' / '+items.length,next:last?(ch===3?'回到开头 ↻':'下个案例 →'):'下一步 →'}
+ for(const [id,s] of Object.entries(text))$(id).textContent=s
+ $('prev').disabled=ch===0&&step===0
+ put($('before'),left,terms);put($('after'),right,terms)
+ $('trace').open=false
+ record(o)
+ if(refocus)$(refocus).children[refocus==='cases'?ch:step].focus({preventScroll:true})
+ if(window.scrollY>230)$('cases').scrollIntoView()
+}
+errors.forEach(([,label],i)=>$('error').add(new Option(label,String(i))))
+$('error').onchange=()=>show(3,Number($('error').value))
+$('prev').onclick=()=>step?show(ch,step-1):show(ch-1,chapters[ch-1][1].length-1)
+$('next').onclick=()=>step+1<chapters[ch][1].length?show(ch,step+1):show((ch+1)%4,0)
+show(0,0)
+</script></body></html>

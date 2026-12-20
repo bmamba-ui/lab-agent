@@ -17,7 +17,7 @@
 
 1. **Agentic RAG + 三段式检索漏斗**
    - 内置 10 份真实实验室管理规范与大型仪器操作手册（按 Markdown 章节结构化切片为 39 个语义块，注入 `【文档｜章节】` 上下文前缀）。
-   - 采用 **Milvus 稠密向量 + 自研中英 2-gram BM25 + RRF 融合 + Cross-Encoder（`bge-reranker-base`）精排 + Sigmoid 阈值过滤**，16 题消融实验 `Hit@1` 从 `87.5%` 提升至 `100.0%`（`MRR 1.0000`），无关噪音召回归零。
+   - 采用 **Milvus 稠密向量 + 中英 2-gram BM25 + RRF 融合 + Cross-Encoder（`bge-reranker-base`）精排**。检索专项评测覆盖 10 份文档的 39 个章节，单独统计库内无答案与无关提问的空结果率。
    - 重构为 Agent 按需调用的检索工具 `search_lab_policies`，支持自主改写 Query 与章节级溯源，端到端冗余 RAG 率由 `100%` 降至 `0%`。
 
 2. **Neuro-Symbolic 智能预约规划 + 结构化推荐卡片**
@@ -30,7 +30,7 @@
 
 4. **用户级跨会话长期记忆（Long-Term Memory）**
    - 新增按 `user_id` 强隔离的 `ai_user_memories` 偏好画像表，支持在 AI 助手「偏好记忆」抽屉或对话内 `manage_user_memory` 工具随时查看、修改、启停与一键清空；用户确认提交预约时自动沉淀常用实验室、设备、时段与时长。
-   - 严守安全边界：偏好关闭或为空时零额外 Token 注入；新会话引用“老时间/上次那个设备”时仅作偏好提示，预约前仍强制实时核验资源与冲突。
+   - 每轮按当前账号读取偏好。询问本人偏好时可直接使用已加载的结果，空记录会标明尚未设置，关闭记忆时不注入偏好。读取失败或用户要求复核时再调用 `get`。预约前仍需实时核验资源与冲突。
 
 5. **轻量级 Agent 全链路可观测性**
    - 内置 `ai_traces` 链路表与零侵入 `TraceCollector`（采集异常静默降级不阻塞对话），自动记录每次请求的 `trace_id`、TTFT、总耗时、LLM 调用次数、Token、工具耗时与报错、确定性护栏命中、RAG 检索质量及草稿产出。
@@ -109,7 +109,15 @@ flowchart LR
 
 > *注：`v2` 首次 37/38 是因 `CTX-01` 跨午夜日期硬编码导致；改为动态未来日期占位符后，`v3-opt-cards` 达成 41/41 (100.0%) 全通过。详细报告见 [`backend/eval/results/`](backend/eval/results/)。
 
-### 2. RAG 检索三阶段消融实验（16 题专项集）
+### 2. RAG 检索专项评测（118 题）
+
+[题库](backend/eval/rag_cases.json)保留 16 道历史题，并给每个章节增加直接提问和口语改写各 1 题，共 94 道有答案题。另有 12 道业务相关但缺少依据的问题和 12 道无关问题。对内容重复的预约冲突规则，允许两个等价章节。
+
+[本地逐题报告](backend/eval/results/rag_local.md)使用本地 BGE 模型和内存余弦检索。按线上参数两路各召回 10 条，融合后精排 5 条，模型仅应用一次 Sigmoid，以 0.05 过滤，最多返回 3 条。精排 Hit@1 为 89/94，Hit@3 为 92/94，MRR@3 为 0.9628。两类负例分别有 8/12 和 11/12 返回空结果。复现部署环境请使用 Milvus 模式。
+
+Hit 和 MRR 只计算有答案题。负例有返回时仍需核对最终回答是否有依据。`run_eval.py` 另行检查检索工具执行、参考章节、关键事实及无依据的处罚数字。
+
+#### 历史对照（原 16 题及 1 道食堂问题，修正精排分数前）
 
 | 检索阶段 | Hit@1 | Hit@3 | MRR | 无关噪音过滤 |
 |---|---:|---:|---:|---|
@@ -258,8 +266,11 @@ Copy-Item backend\.env.example backend\.env
 .venv\Scripts\python.exe backend/eval/test_concurrency.py
 .venv\Scripts\python.exe backend/eval/test_mcp.py
 
-# 2. RAG 检索三阶段消融实验（需启动 Milvus）
-.venv\Scripts\python.exe backend/eval/rag_eval.py
+# 2. RAG 专项评测，任选其一。--output 同时保存逐题 Markdown 与 JSON
+# Milvus 需已导入当前知识库
+.venv\Scripts\python.exe backend/eval/rag_eval.py --backend milvus --output backend/eval/results/rag_milvus
+# 内存余弦模式不连接 Milvus，两种模式都使用 BGE 向量模型和重排模型
+.venv\Scripts\python.exe backend/eval/rag_eval.py --backend local --output backend/eval/results/rag_local
 
 # 3. 全量 41 题端到端评测（需启动 Milvus 与 DeepSeek API）
 .venv\Scripts\python.exe backend/eval/run_eval.py --tag my-run --concurrency 3

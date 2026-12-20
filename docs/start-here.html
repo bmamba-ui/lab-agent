@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一笔预约是怎么产生的？ · LabSpace 项目入门</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f6f1;color:#183734;font:16px/1.75 system-ui,"Microsoft YaHei",sans-serif}
+main,header{width:min(1060px,92%);margin:auto}header,.row,.nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid #cbd9d3;padding:19px 0;font-size:14px}b,strong,h1,h2,h3{font-weight:700}
+header b{font-size:18px;letter-spacing:.03em}a{color:#02665a;text-underline-offset:4px}
+header span,small,.muted,footer{color:#536964;font-size:14px}h1{font-size:clamp(26px,4vw,40px);letter-spacing:-.03em;line-height:1.3;margin:30px 0 8px}
+p{margin:6px 0 16px}button{font:inherit;cursor:pointer;color:inherit;border:1px solid #c2d2ca;background:#fff;padding:8px 16px;border-radius:10px}
+button:focus-visible,summary:focus-visible,a:focus-visible{outline:3px solid #dc8e28;outline-offset:3px}button:hover:not(:disabled){border-color:#046859}
+button:disabled{opacity:.45;cursor:default}.solid,button[aria-current=step]{background:#075e54;color:white;border-color:#075e54}
+nav{display:grid;grid-template-columns:repeat(6,1fr);gap:7px;margin:22px 0 14px}nav button{padding:11px 4px;font-weight:600;font-size:15px}
+nav span{font:13px monospace;opacity:.83;margin-right:6px}article,details{background:white;border:1px solid #d8e0db;border-radius:16px;overflow:hidden}
+.grid{display:grid;grid-template-columns:1.24fr 1fr}.panel{padding:clamp(18px,3vw,32px);min-width:0}
+aside{background:#edf2ef;border-left:1px solid #d8e0db}.label{font-size:13px;font-weight:bold;letter-spacing:.07em;color:#07675b}
+h2{font-size:24px;line-height:1.45;margin:8px 0 14px}h3{font-size:17px;margin:12px 0 6px}blockquote{background:#e1f3ed;border-radius:3px 12px 12px 12px;margin:13px 0;padding:13px 17px;font-weight:600}
+.state{border-bottom:1px solid #ccd9d2;padding:12px 0;display:flex;gap:10px;justify-content:space-between;align-items:baseline;font-size:15px}
+.state b{text-align:right}.state span{color:#4a645d;flex:none}.state:last-of-type{border:0}
+.note{padding:14px 16px;border-radius:10px;background:#fff2d9;color:#694510;font-size:15px;margin:18px 0 0}
+.nav{border-top:1px solid #d8e0db;padding:16px clamp(16px,3vw,32px)}.nav span{font-size:14px;color:#536964}
+details{margin:10px 0;padding:0 20px}summary{padding:14px 0;cursor:pointer;font-weight:600}details p{font-size:15px}
+code,pre{font:14px/1.65 Consolas,monospace;overflow-wrap:anywhere}pre{background:#153933;color:#f3fff7;padding:17px;border-radius:10px;white-space:pre-wrap;margin:0 0 12px}
+#choice{display:flex;gap:8px;flex-wrap:wrap}#choice button{font-size:14px;padding:6px 10px}button[aria-pressed=true]{background:#e0f2eb;border-color:#086859}
+section{margin:30px 0}footer{padding:12px 0 35px}#stateText{margin:12px 0 0}
+@media(max-width:750px){nav{grid-template-columns:repeat(3,1fr)}.grid{grid-template-columns:1fr}aside{border-left:0;border-top:1px solid #d8e0db}.nav span{display:none}h2{font-size:21px}.nav button{font-size:15px;padding:9px 13px}}
+summary{overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<header><b>LabSpace　/　项目入门</b><a href="./data-flow.html">查看每一步传递的数据 →</a><span>离线演示 · 使用示例数据 · 不会提交真实预约</span></header>
+<main>
+<h1>一笔预约是怎么产生的？</h1>
+<p>跟着一场 35 人的组会走一遍。每走一步，看看「本次新增预约」这个数字有没有变化。</p>
+<nav aria-label="选择步骤" id="steps"></nav>
+<article>
+<div class="grid" aria-live="polite">
+<div class="panel">
+<div class="label" id="who"></div><h2 id="title"></h2>
+<blockquote id="example"></blockquote>
+<p id="explain"></p>
+<div id="choice"></div><div class="note" id="why"></div>
+</div>
+<aside class="panel">
+<div class="label">此刻，系统里有什么？</div>
+<div class="state"><span>选中的房间</span><b id="room"></b></div>
+<div class="state"><span>时间</span><b id="slot"></b></div>
+<div class="state"><span>草稿</span><b id="draft"></b></div>
+<div class="state"><span>本次新增预约</span><b id="count"></b></div>
+<div class="state"><span>审核状态</span><b id="status"></b></div>
+<p class="muted" id="stateText"></p>
+</aside>
+</div>
+<div class="nav"><button id="prev">← 上一步</button><span id="page"></span><button id="next" class="solid">下一步 →</button></div>
+</article>
+<details id="source"><summary id="summary"></summary>
+<p class="muted">在编辑器里按 Ctrl+P，输入下面的路径和行号。行号随版本变化，也可以按 Ctrl+F 搜索函数名。</p>
+<pre id="path"></pre><p id="read"></p></details>
+<section><h2>换句话问，系统会怎么做？</h2>
+<details><summary>“实验室预约有什么规定？”</summary><p>这是查手册。助手调用 <code>search_lab_policies</code>，从学校规章里找相关段落，再根据段落解释并列出来源。这个过程叫 RAG，意思是先查资料再回答。它不会创建预约。</p></details>
+<details><summary>“明天下午哪间实验室还有空？”</summary><p>这是查实时数据。手册可以写开放时间，却不知道谁刚刚预约了这间房。需要查实验室、设备和预约表。想要连续两小时的备选时段，就让规划函数计算。</p></details>
+<details><summary>“我直接在实验室页面填写表单，流程一样吗？”</summary><p>表单把房间、日期和时间直接发给 <code>POST /api/reservation</code>，省去了对话和选卡。两条路径都调用 <code>validate_reservation_rules</code> 检查预约条件，提交后都要等管理员审核。</p></details>
+<details><summary>“下次也记住我常用的设备。”</summary><p>同一段聊天里，“第二个”指的是刚才的推荐。换一段聊天还能用的偏好，则按用户保存。偏好记忆可以查看、修改、关闭或清空。它只提供线索，空闲时段还得重新查。</p></details>
+</section>
+<footer>案例参考 <code>backend/tests/run_ci_tests.py</code> 的 CI-3，扩展了管理员审核步骤。页面只在浏览器里模拟流程，切换结果可以反复练习。配套阅读见同目录的 <a href="./code-map.md">code-map.md</a>。</footer>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+const cards=[
+['提需求','你和网页 · Vue','一句话怎样到达服务器？','“后天下午两点到六点之间，找一间能坐 35 人的实验室，连续用两小时。”',
+'你点击发送，网页把这句话交给后端的聊天接口。接口就是双方约好的接收地址。继续聊天时，网页还会带上这段对话的编号。',
+'这时消息已经可以被保存。你说了想预约，系统还不知道你会选哪间房。','后端还没生成任何候选方案。',
+'frontend/src/views/AiChatView.vue:389','sendMessage','先看 payload 里装了什么，再找 /api/ai/chat/stream。后端在 backend/app/api/ai_chat.py 的 chat_stream 接收它。'],
+['找空位','大模型与规划函数 · 两者分工','谁算出了空闲时段？','方案 1　电子技术实验室 · 36 座 · 14:00–16:00',
+'大模型把“35 人、两小时”整理成条件，选择推荐工具。工具调用 Python 函数，排除容量不足的房间，再从开放时间里减掉已占用的时段，最后给可行方案排序。',
+'这里的 Agent 就是能根据你的话选择工具、读取结果、再决定下一步的程序。算时间和查占用都有具体代码。',
+'推荐只是查询当时的结果。别人仍可提交同一时段的申请。',
+'backend/app/services/reservation_planner.py:160','plan_reservation_slots','先认两个参数：min_capacity 表示至少要坐多少人，duration_minutes 表示使用多少分钟。再找 sort_key，看看可行方案按什么顺序展示。'],
+['选方案','网页按钮与后端 · 生成草稿','点了方案，就算预约了吗？','你点击了「选择方案 1」。',
+'网页提交推荐消息的编号和选项序号。后端取出原方案，重新检查可用性，生成一张有房间、日期、时间和人数要求的待确认卡片。这次点击无须再问大模型。',
+'草稿就像一张已经填写好、还没交出去的申请表。你可以继续修改或放弃。',
+'聊天消息里有一张待确认卡片。预约表还没有新增记录。',
+'backend/app/api/ai_drafts.py:354','select_recommendation','找 draft_status="pending"。这里保存的是 AiMessage，也就是聊天消息。稍后对照第 5 步保存的 Reservation。'],
+['改时间','助手与会话记忆 · 更新草稿','它怎么知道要推迟什么？','“往后推半小时。”',
+'程序把上一张草稿交给模型。模型选择修改草稿的工具，传入 30 分钟。工具把起止时间都往后移，再检查新时段，保留 35 人的要求。',
+'修改成功后，原卡片会标为已被替代。确认旧卡片时，后端会提醒你用最新版本。',
+'当前有效的草稿只有一张。你没有重新说房间和日期，系统从这次会话里取到了它们。',
+'backend/app/ai_tools.py:516','update_active_reservation_draft','搜索 active_draft 和 shift_minutes。前者是正在编辑的草稿，后者是要平移的分钟数。'],
+['确认提交','后端与业务数据库 · 最后复核','谁决定申请能否提交？','你点击了「确认提交」。',
+'后端再次核对身份、草稿状态、房间容量、开放时间和时段冲突。全部通过才写入一条待审核预约。切换下面的容量，看看结果有什么变化。',
+'提交前必须再查一次，因为你看卡片时，房间信息和其他人的预约都可能发生变化。',
+'申请已有自己的预约编号。再次确认同一张卡片会返回已有结果，避免重复创建。',
+'backend/app/api/ai_drafts.py:140','confirm_draft','依次找到 validate_reservation_rules、Reservation(、status=0 和 db.commit()。它们分别对应复核、创建记录、设为待审核和提交事务。'],
+['等审核','管理员与预约管理页 · 审核结果','提交成功以后还差哪一步？','管理员在预约管理页查看这条申请。',
+'管理员可以通过或拒绝。学生能在自己的预约列表里查到结果。切换下面的审核决定，看看预约记录是否还在。',
+'申请已提交与审核已通过是两个时刻。聊天里拿到预约编号，只能说明申请已经创建。',
+'审核改变已有记录的状态，不会再创建第二条预约。',
+'backend/app/api/reservation.py:273','review_reservation','看 data.status 和最后的更新条件。业务状态在 backend/app/models/reservation.py 第 41 行定义。']
+]
+let step=0, low=false, reject=false
+const tabs=cards.map((c,i)=>{
+  const b=document.createElement('button')
+  b.innerHTML='<span>0'+(i+1)+'</span>'+c[0]
+  b.onclick=()=>go(i)
+  $('steps').append(b)
+  return b
+})
+function options(labels,current,change){
+  labels.forEach((txt,i)=>{
+    const b=document.createElement('button')
+    b.textContent=txt
+    b.setAttribute('aria-pressed',String(i===Number(current)))
+    b.onclick=()=>{change(Boolean(i));draw();$('choice').children[i].focus()}
+    $('choice').append(b)
+  })
+}
+function go(i){
+  step=i
+  if(i<4)low=false
+  if(i<5)reject=false
+  draw()
+}
+function draw(){
+  const c=cards[step],blocked=low && step>=4,submitted=step>=4&&!blocked
+  tabs.forEach((t,i)=>i===step?t.setAttribute('aria-current','step'):t.removeAttribute('aria-current'))
+  const data={who:c[1],title:c[2],example:c[3],explain:c[4],why:c[5],stateText:c[6],path:c[7],read:c[9],
+    room:step<2?'尚未选定':'电子技术实验室',slot:step<2?'尚未选定':step===2?'14:00–16:00':'14:30–16:30',
+    draft:step<2?'还没有':submitted?'已确认':step===2?'等你确认':'已更新，等你确认',
+    count:submitted?'1 条':'0 条',status:!submitted?'尚未提交':step===4?'待审核':reject?'已拒绝':'已通过',
+    summary:'想看对应代码？搜索 '+c[8],page:'第 '+(step+1)+' 步，共 6 步',next:step===5?'重新体验 ↻':'下一步 →'}
+  $('choice').replaceChildren()
+  if(step===4)options(['容量仍为 36 人','容量改为 10 人'],low,v=>low=v)
+  if(step===5&&!low)options(['通过申请','拒绝申请'],reject,v=>reject=v)
+  if(blocked){
+    data.stateText='35 人坐不下，后端拦截本次提交。请重新找满足人数要求的房间。'
+    if(step===4)data.next='查看结果 →'
+    if(step===5)Object.assign(data,{who:'提交未成功',title:'管理员能看到这张草稿吗？',example:'没有生成新的申请。',explain:'这间房现在只有 10 个座位，提交时就被拦下了，管理员没有收到这张申请。',why:'点击「上一步」，选择「容量仍为 36 人」，就能走完另一条路径。',path:'backend/app/services/reservation_service.py:90',summary:'想看对应代码？搜索 validate_reservation_rules',read:'找到 lab.capacity < min_capacity。当前容量小于需要的人数时，程序会返回错误。'})
+  }
+  for(const [id,txt] of Object.entries(data))$(id).textContent=txt
+  $('prev').disabled=step===0
+}
+$('prev').onclick=()=>go(step-1)
+$('next').onclick=()=>go((step+1)%cards.length)
+draw()
+</script>
+</body>
+</html>
