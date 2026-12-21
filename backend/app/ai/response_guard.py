@@ -4,11 +4,13 @@ import re
 from langchain_core.messages import ToolMessage
 
 
-# 拦截模型将草稿说成已执行的常见表述。状态查询、政策说明和未来时不能一概替换。
+# 拦截模型将草稿说成已执行的常见表述。状态查询、政策说明、条件假设和未来时不能一概替换。
 _CLAIM = re.compile(
     r"(?<!未)(?<!没)(?<!没有)(?<!无法)(?<!不代表)(?<!并非)(?<!才算)(?<!修改)(?<!变更)(?<!为“)(?<!/)"
-    r"(?:已(?:经)?(?:成功)?(?:为你|为您|帮你|帮您|替你|替您)?"
-    r"(?:成功)?(?:提交(?!预约的|申请的)|完成预约|预约(?:成功|了)?|预订(?:成功|了)?|订好|订到|取消(?:了)?|改期(?:成功|完成|了)?|改到|换成|更换(?:成功|完成|了)?|换机(?:成功|完成|了)?|审批通过)"
+    r"(?<!是否)(?<!如)(?<!若)(?<!如果)(?<!假如)(?<!倘若)(?<!如您)(?<!如你)(?<!若您)(?<!若你)(?<!如果您)(?<!如果你)(?<!针对)(?<!当前)"
+    r"(?:已(?:经)?(?:成功)?(?:为你|为您|帮你|帮您|替你|替您)"
+    r"(?:成功)?(?:提交(?!预约的|申请的|报修|故障单|书面)|完成预约|预约(?:成功|了)?|预订(?:成功|了)?|订好|订到|取消(?:了)?|改期(?:成功|完成|了)?|改到|换成|更换(?:成功|完成|了)?|换机(?:成功|完成|了)?|审批通过)"
+    r"|已(?:经)?(?:成功)?(?:提交(?!预约的|申请的|报修|故障单|书面)|完成预约|预约(?:成功|了)?(?!设备(?:故障|维修|异常)|时段|资源)|预订(?:成功|了)?|订好|订到|取消(?:了)?|改期(?:成功|完成|了)?|改到|换成|更换(?:成功|完成|了)?|换机(?:成功|完成|了)?|审批通过)"
     r"|(?:预约|预订|申请|取消|提交|改期|换机|协调申请)(?:申请|订单)?(?:已)?(?:提交|取消|办理|更换|批准)?成功"
     r"|(?:预约|预订|订单|申请|协调申请)(?:现)?已(?:经)?(?:成功)?(?:取消|完成|生效|通过|改期|换机))"
     r"(?!后|时|的|再|才|则|会|可以|可|前|或|与|和|规则|流程|政策|记录|状态|列表|情况|筛选|方案|草稿)"
@@ -16,6 +18,10 @@ _CLAIM = re.compile(
 _CLEAR = re.compile(r"已(?:经)?(?:为你|为您|帮你|帮您)?(?:成功)?清空|清空成功")
 _FALLBACK = "本轮没有执行预约提交、改期、取消或协调申请。请核对待确认卡片，实际状态以「我的预约」为准。"
 _CLEAR_HELP = "偏好尚未清空。如需清空，请在「偏好记忆」中点击「清空」并确认。"
+_TASK_CLAIM = re.compile(
+    r"已(?:经)?(?:成功)?(?:帮你|为你|为您)?(?:创建|设置|订阅|开启|取消|暂停|恢复|删除).{0,12}(?:任务|监控|订阅|提醒|候补)|"
+    r"(?:任务|监控|订阅|提醒|候补)[#＃\d]*(?:已(?:经)?(?:创建|设置|开启|取消|暂停|恢复|删除)|成功)"
+)
 
 
 def safe_reply(text: str, messages: list, parse) -> str:
@@ -23,6 +29,7 @@ def safe_reply(text: str, messages: list, parse) -> str:
     clear = False
     draft = None
     coord_draft = None
+    task_result = None
     records = []
     for msg in reversed(messages):
         if msg.type == "human":
@@ -30,6 +37,7 @@ def safe_reply(text: str, messages: list, parse) -> str:
         if not isinstance(msg, ToolMessage) or msg.status == "error":
             continue
         if msg.name not in {
+            "manage_proactive_tasks",
             "get_my_reservation",
             "analyze_my_reservations",
             "manage_user_memory",
@@ -42,6 +50,8 @@ def safe_reply(text: str, messages: list, parse) -> str:
         }:
             continue
         data = parse(msg.content)
+        if msg.name == "manage_proactive_tasks" and isinstance(data, dict) and task_result is None:
+            task_result = data.get("error") or data.get("message")
         if not isinstance(data, dict) or "error" in data:
             continue
         if msg.name == "manage_user_memory" and data.get("requiresMemoryClearConfirmation"):
@@ -58,6 +68,8 @@ def safe_reply(text: str, messages: list, parse) -> str:
     plain = re.sub(r"[\s*_\x60~\u200b]+", "", text)
     if clear or _CLEAR.search(plain):
         return _CLEAR_HELP
+    if _TASK_CLAIM.search(plain):
+        return task_result or "本轮没有执行后台任务变更，请在「监控与提醒」中核对。"
     if not _CLAIM.search(plain):
         return text
     if coord_draft:
@@ -92,4 +104,4 @@ def safe_reply(text: str, messages: list, parse) -> str:
 
 def risky_sentence(text: str) -> bool:
     plain = re.sub(r"[\s*_\x60~\u200b]+", "", text)
-    return bool(_CLAIM.search(plain) or _CLEAR.search(plain))
+    return bool(_CLAIM.search(plain) or _CLEAR.search(plain) or _TASK_CLAIM.search(plain))

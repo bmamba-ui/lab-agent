@@ -20,6 +20,7 @@ from app.services.admin_analytics import (
 from app.services.reservation_service import (
     build_active_resource_reservations_query,
     explicit_headcount,
+    reservation_ended,
     reservation_constraints,
     ReservationConflict,
     validated_draft,
@@ -573,6 +574,8 @@ def prepare_cancel_reservation(runtime: ToolRuntime, reservation_id: int) -> dic
 
         if reservation.status not in (0, 1):
             return {"error": "只有待审核、已通过的预约可以取消"}
+        if reservation_ended(reservation):
+            return {"error": "预约已结束，无法取消。"}
         return {
             "cancellationDraft": {
                 "reservation_id": reservation.id,
@@ -838,6 +841,39 @@ def manage_user_memory(
             return {"error": err.message}
 
 
+_TASK_ACTIONS = {"pause": "暂停", "resume": "恢复|重启|继续", "cancel": "取消|删除|退订|停止"}
+
+
+def _authorized_task_change(question: str, action: str, task_id: int | None) -> bool:
+    """只信当前用户原话。歧义时保留原状态，让用户补充任务编号或使用任务面板。"""
+    text = re.sub(r"\s+", "", question).strip("。！!，,")
+    if action in _TASK_ACTIONS:
+        # 仅接受单个明确指令，避免把预约号、其他任务编号或询问操作方法当作授权。
+        verb = f"(?:{_TASK_ACTIONS[action]})"
+        target = rf"(?:我的)?(?:后台)?(?:(?:监控|提醒|订阅|候补)?任务|提醒|订阅)(?:编号|号)?[:：]?[#＃]?{task_id}号?"
+        return bool(re.fullmatch(
+            rf"(?:麻烦|请|帮忙)?(?:帮我|为我|给我)?(?:把|将)?(?:{verb}(?:一下|掉)?{target}|{target}{verb})(?:一下|吧)?",
+            text,
+        ))
+    # “告诉我有没有空位”是查询；“一有空位就告诉我”才包含后续通知的委托。
+    if re.search(
+        r"不要|别再|别给|别帮|别.{0,6}(?:提醒|通知|关注|监控|订阅|盯|候补|创建)|不必|不用|不想|不需要|无需|禁止|"
+        r"如何|怎么|是否|有哪些|查看|查询|看看|只(?:想)?(?:查|看|问)|已(?:经)?订阅|"
+        r"不(?:再|要再)?(?:提醒|通知|关注|监控|订阅|盯|候补|创建)|有没有.{0,8}(?:给我|帮我|订阅|提醒|通知)|"
+        r"(?:取消|暂停|恢复|停止|删除|退订)(?:我的|后台)?(?:任务|监控|提醒|通知|订阅|候补)|退订",
+        text,
+    ):
+        return False
+    return bool(re.search(
+        r"(?:提醒|通知|叫)我|(?:请|帮我|给我|替我|为我|持续|一直|时刻)(?:持续)?(?:盯|留意|关注|监控|候补|订阅)|"
+        r"(?:^|[，,。])(?:盯着|持续关注|监控|订阅|候补)|"
+        r"(?:设置|添加|开启|创建|开通|安排|加入|设个|设一个).{0,24}(?:通知|提醒|监控|订阅|候补)|"
+        r"(?:一旦|如果|空出来|有空位|有结果|审核通过|开始前).{0,16}(?:就|再|及时|马上|立即)告诉我|"
+        r"(?:空出来|有空位|有结果|审核通过)(?:了)?[，,]?告诉我",
+        text,
+    ))
+
+
 @tool
 def manage_proactive_tasks(
     runtime: ToolRuntime,
@@ -870,7 +906,7 @@ def manage_proactive_tasks(
       * review_watch：审核进度追踪通知（传 reservation_id 追踪单笔，或不传追踪本人全部待审核预约）。
       * disruption_watch：设备维修/实验室关闭异常预警。
     - action="list"：查询本人已有后台任务列表。
-    - action="pause" / "resume" / "cancel"：按 task_id 暂停、恢复或取消本人已委托的任务。
+    - action="pause" / "resume" / "cancel"：仅当用户本轮明确指明操作和任务编号时调用，否则先列出任务。
     """
     user_id = runtime.state.get("user_id")
     if type(user_id) is not int or user_id < 1:
@@ -880,20 +916,17 @@ def manage_proactive_tasks(
         try:
             if action == "list":
                 return list_watch_tasks(db, user_id, status=status, task_type=task_type)
+            question = _question(runtime.state or {})
+            if not _authorized_task_change(question, action, task_id):
+                if action == "create":
+                    return {"error": "未检测到明确的后台监控或提醒委托，未创建后台任务。"}
+                return {"error": "未更改后台任务。请明确操作和任务编号，例如“暂停任务 #3”，或在提醒面板操作。"}
             if action in ("pause", "resume", "cancel"):
                 if task_id is None or task_id < 1:
                     return {"error": "请提供有效的后台任务编号 task_id"}
                 task = update_watch_task_status(db, user_id, task_id, action=action)
                 verb = {"pause": "已暂停", "resume": "已恢复运行", "cancel": "已取消"}[action]
                 return {"task": task, "message": f"后台任务 #{task['id']} {verb}。"}
-
-            # action == "create"：防止纯只读提问时模型误建后台任务
-            question = _question(runtime.state or {})
-            if not re.search(
-                r"盯|提醒|通知|订阅|关注|候补|监控|留意|告诉我|叫我|有空.{0,6}(?:说|喊|发|提醒|通知)|空出来",
-                question,
-            ) or re.search(r"不要(?:再)?(?:提醒|监控|通知|盯)|别(?:再)?(?:提醒|监控|通知|盯)", question):
-                return {"error": "未检测到明确的后台监控或提醒委托，未创建后台任务。"}
 
             if not task_type:
                 return {"error": "请明确要创建的后台任务类型（slot_watch / start_reminder / review_watch / disruption_watch）"}

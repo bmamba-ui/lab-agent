@@ -78,6 +78,11 @@ class AiMessage(Base):
         nullable=True,
         comment="结构化数据分析图表 JSON",
     )
+    attachments_json: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="用户消息附带的多模态附件展示元数据 JSON",
+    )
     recommendations_json: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
@@ -162,6 +167,11 @@ def ensure_ai_schema_columns(bind_engine) -> None:
             with bind_engine.begin() as conn:
                 conn.execute(
                     text("ALTER TABLE ai_messages ADD COLUMN charts_json TEXT NULL")
+                )
+        if "attachments_json" not in cols:
+            with bind_engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE ai_messages ADD COLUMN attachments_json TEXT NULL")
                 )
         # 清理历史遗留的同会话多条 pending 草稿：每个会话只保留最新一条 pending，其余置为 superseded
         with bind_engine.begin() as conn:

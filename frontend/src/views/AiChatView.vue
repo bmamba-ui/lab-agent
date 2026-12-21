@@ -32,7 +32,110 @@ const submittingReservation = ref(false)
 const submittingCancellation = ref(false)
 const submittingCoordination = ref(false)
 const selectingRecommendation = ref(false)
+const uploadingAttachments = ref(false)
+const draggingFiles = ref(false)
+const fileInputRef = ref(null)
+const pendingAttachments = ref([])
 let abortController = null
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+const ATTACHMENT_ACCEPT =
+  '.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.md,.txt,.csv,.jpg,.jpeg,.png,.webp,.gif'
+
+function resolveAssetUrl(url) {
+  if (!url) return ''
+  if (/^https?:\/\//i.test(url)) return url
+  return `${API_BASE}${url}`
+}
+
+function formatFileSize(bytes) {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function triggerFilePicker() {
+  if (isBusy()) return
+  fileInputRef.value?.click()
+}
+
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean)
+  if (!files.length) return
+  const remainingSlots = 5 - pendingAttachments.value.length
+  if (remainingSlots <= 0) {
+    ElMessage.warning('单次对话最多附带 5 个文件或图片')
+    return
+  }
+  const toUpload = files.slice(0, remainingSlots)
+  if (files.length > remainingSlots) {
+    ElMessage.warning(`单次最多附带 5 个附件，已截取前 ${remainingSlots} 个`)
+  }
+  uploadingAttachments.value = true
+  try {
+    for (const file of toUpload) {
+      const formData = new FormData()
+      formData.append('file', file)
+      if (inputText.value.trim()) {
+        formData.append('hint', inputText.value.trim().slice(0, 200))
+      }
+      const res = await request.post('/api/ai/attachments/upload', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 60000
+      })
+      if (res.data) {
+        pendingAttachments.value.push(res.data)
+        if (res.data.parseStatus === 'error' || res.data.parseStatus === 'unsupported') {
+          ElMessage.warning(res.data.errorMessage || `${file.name} 解析不完整`)
+        }
+      }
+    }
+  } catch (error) {
+    ElMessage.error(error.message || '附件上传失败')
+  } finally {
+    uploadingAttachments.value = false
+    if (fileInputRef.value) fileInputRef.value.value = ''
+  }
+}
+
+function handleFileInputChange(event) {
+  uploadFiles(event.target?.files)
+}
+
+function handlePasteFiles(event) {
+  const items = event.clipboardData?.items
+  if (!items?.length) return
+  const pastedFiles = []
+  for (const item of items) {
+    if (item.kind === 'file') {
+      const f = item.getAsFile()
+      if (f) pastedFiles.push(f)
+    }
+  }
+  if (pastedFiles.length) {
+    event.preventDefault()
+    uploadFiles(pastedFiles)
+  }
+}
+
+function handleDropFiles(event) {
+  draggingFiles.value = false
+  if (isBusy()) return
+  const files = event.dataTransfer?.files
+  if (files?.length) {
+    uploadFiles(files)
+  }
+}
+
+async function removePendingAttachment(att) {
+  if (uploadingAttachments.value) return
+  pendingAttachments.value = pendingAttachments.value.filter((a) => a.id !== att.id)
+  try {
+    await request.delete(`/api/ai/attachments/${att.id}`)
+  } catch {
+    // 忽略已删除或网络抖动
+  }
+}
 
 // 待确认草稿及其关联的 MySQL 消息 ID（用于跨刷新恢复和状态回写）
 const pendingReservation = ref(null)
@@ -213,7 +316,8 @@ function isBusy() {
     submittingReservation.value ||
     submittingCancellation.value ||
     submittingCoordination.value ||
-    selectingRecommendation.value
+    selectingRecommendation.value ||
+    uploadingAttachments.value
   )
 }
 
@@ -248,6 +352,7 @@ async function selectSession(sessionId) {
       toolSteps: m.toolSteps || [],
       recommendations: m.recommendations || [],
       charts: m.charts || [],
+      attachments: m.attachments || [],
       planning: m.planning,
       progressText: '',
       failed: false
@@ -512,6 +617,7 @@ function startNewChat() {
   pendingReservation.value = null
   pendingCancellation.value = null
   pendingCoordination.value = null
+  pendingAttachments.value = []
   pendingMessageId.value = null
   chatMessages.value = []
   inputText.value = ''
@@ -537,14 +643,24 @@ watch(
 
 async function sendMessage() {
   const content = inputText.value.trim()
-  if (!content || isBusy()) return
+  const attached = [...pendingAttachments.value]
+  if ((!content && attached.length === 0) || isBusy()) return
+
+  const displayContent =
+    content ||
+    `我上传了附件（${attached
+      .slice(0, 3)
+      .map((a) => a.filename)
+      .join('、')}），请结合附件内容帮我分析并给出下一步建议。`
 
   chatMessages.value.push({
     role: 'user',
-    content: content
+    content: displayContent,
+    attachments: attached
   })
 
   inputText.value = ''
+  pendingAttachments.value = []
   sending.value = true
 
   const assistantMessage = reactive({
@@ -562,8 +678,11 @@ async function sendMessage() {
 
   abortController = new AbortController()
   try {
-    // 新版持久化协议：只发 session_id 和本轮单条 message
+    // 新版持久化协议：传 session_id、本轮 message 及可选多模态 attachment_ids
     const payload = { message: content }
+    if (attached.length > 0) {
+      payload.attachment_ids = attached.map((a) => a.id)
+    }
     if (currentSessionId.value !== null) {
       payload.session_id = currentSessionId.value
     }
@@ -667,7 +786,13 @@ onMounted(() => {
       </aside>
 
       <!-- 右侧主聊天面板 -->
-      <div class="surface-card chat-panel">
+      <div
+        class="surface-card chat-panel"
+        :class="{ 'chat-panel-dragging': draggingFiles }"
+        @dragover.prevent="draggingFiles = true"
+        @dragleave.self="draggingFiles = false"
+        @drop.prevent="handleDropFiles"
+      >
         <div ref="chatContainer" class="chat-messages">
           <p v-if="chatMessages.length === 0" class="empty-message">
             有什么预约或设备使用问题，发消息问我吧。
@@ -694,6 +819,43 @@ onMounted(() => {
               ></div>
 
               <p v-else class="message-bubble">{{ message.content }}</p>
+
+              <div v-if="message.role === 'user' && message.attachments?.length" class="message-attachments">
+                <div
+                  v-for="att in message.attachments"
+                  :key="att.id"
+                  class="message-attachment-item"
+                  :title="att.previewText || att.filename"
+                >
+                  <a
+                    v-if="att.modality === 'image'"
+                    :href="resolveAssetUrl(att.url)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="att-thumb-link"
+                  >
+                    <img
+                      :src="resolveAssetUrl(att.url)"
+                      :alt="att.filename"
+                      class="att-thumb"
+                    />
+                  </a>
+                  <div class="att-info">
+                    <span class="att-name">{{ att.filename }}</span>
+                    <small class="att-meta">
+                      {{ att.modality === 'image' ? '图片' : att.extension.toUpperCase().replace('.', '') }}
+                      ·
+                      {{
+                        att.parseStatus === 'parsed'
+                          ? '已解析'
+                          : att.parseStatus === 'partial'
+                            ? '部分解析'
+                            : '未解析'
+                      }}
+                    </small>
+                  </div>
+                </div>
+              </div>
 
               <el-button
                 v-if="message.requiresMemoryClearConfirmation && index === chatMessages.length - 1"
@@ -973,19 +1135,89 @@ onMounted(() => {
           </div>
         </div>
 
+        <div v-if="pendingAttachments.length || uploadingAttachments" class="pending-attachments-bar">
+          <div
+            v-for="att in pendingAttachments"
+            :key="att.id"
+            class="pending-att-chip"
+            :title="att.previewText || att.errorMessage || att.filename"
+          >
+            <img
+              v-if="att.modality === 'image'"
+              :src="resolveAssetUrl(att.url)"
+              :alt="att.filename"
+              class="pending-att-thumb"
+            />
+            <span v-else class="pending-att-badge">
+              {{ att.extension.toUpperCase().replace('.', '') }}
+            </span>
+            <div class="pending-att-text">
+              <span class="pending-att-name">{{ att.filename }}</span>
+              <small>
+                {{ formatFileSize(att.sizeBytes) }} ·
+                {{
+                  att.parseStatus === 'parsed'
+                    ? '已解析'
+                    : att.parseStatus === 'partial'
+                      ? '部分解析'
+                      : '解析失败'
+                }}
+              </small>
+            </div>
+            <button
+              type="button"
+              class="pending-att-remove"
+              title="移除附件"
+              @click="removePendingAttachment(att)"
+            >
+              ×
+            </button>
+          </div>
+          <span v-if="uploadingAttachments" class="pending-att-loading">正在上传并解析附件...</span>
+        </div>
+
         <form class="chat-input-row" @submit.prevent="sendMessage">
+          <input
+            ref="fileInputRef"
+            type="file"
+            multiple
+            :accept="ATTACHMENT_ACCEPT"
+            style="display: none"
+            @change="handleFileInputChange"
+          />
+          <button
+            type="button"
+            class="secondary-button attach-button"
+            title="上传图片或文档（支持 PDF/DOCX/PPTX/XLSX/MD/TXT/图片，也支持拖拽与 Ctrl+V 粘贴截图）"
+            :disabled="isBusy() || pendingAttachments.length >= 5"
+            @click="triggerFilePicker"
+          >
+            {{ uploadingAttachments ? '解析中...' : '+ 附件' }}
+          </button>
           <input
             v-model="inputText"
             class="chat-input"
-            :placeholder="chatMessages.length === 0 ? '例如：RTX4090 单次最多约几小时？' : ''"
+            :placeholder="
+              chatMessages.length === 0
+                ? '可提问、上传 PDF/Word/PPT/Excel/图片，或直接 Ctrl+V 粘贴截图...'
+                : '输入问题，或粘贴截图 / 上传附件...'
+            "
             aria-label="发送给 AI 助手的消息"
             :disabled="isBusy()"
             maxlength="4000"
+            @paste="handlePasteFiles"
           />
           <button v-if="sending" type="button" class="stop-button" @click="stopGenerating">
             停止生成
           </button>
-          <button v-else type="submit" class="primary-button" :disabled="isBusy()">发送</button>
+          <button
+            v-else
+            type="submit"
+            class="primary-button"
+            :disabled="isBusy() || (!inputText.trim() && pendingAttachments.length === 0)"
+          >
+            发送
+          </button>
         </form>
       </div>
     </div>
@@ -1734,5 +1966,147 @@ onMounted(() => {
   color: #64748b;
   font-weight: 400;
   margin-left: 4px;
+}
+
+.chat-panel-dragging {
+  outline: 2px dashed #5d73e8;
+  outline-offset: -4px;
+}
+
+.pending-attachments-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border: 1px dashed #cbd5e1;
+  border-radius: 10px;
+  background: #f8fafc;
+}
+
+.pending-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid #dbe4f0;
+  border-radius: 8px;
+  background: #ffffff;
+  max-width: 260px;
+}
+
+.pending-att-thumb {
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.pending-att-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: #eef2ff;
+  color: #4338ca;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.pending-att-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.pending-att-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: #1e293b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pending-att-text small {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.pending-att-remove {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.pending-att-remove:hover {
+  color: #dc2626;
+}
+
+.pending-att-loading {
+  font-size: 12px;
+  color: #4f46e5;
+}
+
+.attach-button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.message-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+  justify-content: flex-end;
+}
+
+.message-attachment-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid #dbe4f0;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #1e293b;
+  max-width: 260px;
+}
+
+.att-thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: 6px;
+  object-fit: cover;
+  display: block;
+}
+
+.att-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.att-name {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.att-meta {
+  font-size: 11px;
+  color: #64748b;
 }
 </style>

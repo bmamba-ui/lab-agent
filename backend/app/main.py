@@ -14,6 +14,7 @@ from app.models.ai_session import (
 )
 from app.models.ai_trace import AiTrace
 from app.models.ai_memory import AiUserMemory
+from app.models.ai_attachment import AiAttachment
 from app.models.proactive_task import (
     AgentWatchTask,
     ProactiveEventLog,

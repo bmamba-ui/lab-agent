@@ -101,6 +101,7 @@ def _serialize_message(m: AiMessage) -> dict:
         "cancellationDraft": _parse_json_field(m.cancellation_draft_json, None),
         "coordinationDraft": _parse_json_field(m.coordination_draft_json, None),
         "charts": _parse_json_field(m.charts_json, []),
+        "attachments": _parse_json_field(m.attachments_json, []),
         "recommendations": cards,
         "planning": planning,
         "recommendationsUpdated": m.recommendations_json is not None,
@@ -412,6 +413,11 @@ def _hydrate_pending_draft_from_db(session_id: int, graph_input: dict) -> None:
                 "recovery": recovery, "draft_message_id": recovery.get("draftMessageId"),
                 "plan_message_id": latest.id,
             }
+        if planning and planning.get("reschedule_from"):
+            if not recovery:
+                graph_input["active_task"]["type"] = "reservation_reschedule"
+            graph_input["active_task"].update(reschedule_from=planning["reschedule_from"],
+                                              remark=planning.get("remark"))
         pending_msg = (
             db.query(AiMessage)
             .filter(
@@ -429,7 +435,7 @@ def _hydrate_pending_draft_from_db(session_id: int, graph_input: dict) -> None:
         coord_draft = _parse_json_field(pending_msg.coordination_draft_json, None)
         if isinstance(res_draft, dict):
             graph_input["active_draft"] = {"draft_type": "reservation", **res_draft}
-            if recovery:
+            if planning:
                 return
             graph_input["active_task"] = {
                 "type": (
@@ -442,6 +448,8 @@ def _hydrate_pending_draft_from_db(session_id: int, graph_input: dict) -> None:
             }
         elif isinstance(can_draft, dict):
             graph_input["active_draft"] = {"draft_type": "cancellation", **can_draft}
+            if planning:
+                return
             graph_input["active_task"] = {
                 "type": "reservation_cancellation",
                 "stage": "draft_pending",
@@ -449,6 +457,8 @@ def _hydrate_pending_draft_from_db(session_id: int, graph_input: dict) -> None:
             }
         elif isinstance(coord_draft, dict):
             graph_input["active_draft"] = {"draft_type": "coordination", **coord_draft}
+            if planning:
+                return
             graph_input["active_task"] = {
                 "type": "resource_coordination",
                 "stage": "draft_pending",

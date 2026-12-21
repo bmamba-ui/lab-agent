@@ -10,7 +10,9 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     # 新版持久化模式：传 session_id + 本轮单条 message（推荐）
     session_id: int | None = None
-    message: str | None = Field(default=None, min_length=1, max_length=4000)
+    message: str | None = Field(default=None, max_length=4000)
+    # 多模态附件 ID 列表（通过 POST /api/ai/attachments/upload 上传取得，单轮最多 5 个）
+    attachment_ids: list[int] = Field(default_factory=list, max_length=5)
     # 兼容旧版前端：未升级前端前仍允许传 messages 列表
     messages: list[ChatMessage] | None = Field(
         default=None, min_length=1, max_length=20

@@ -22,6 +22,8 @@ from app.services.reservation_recovery import recover_plan
 from app.services.reservation_service import (
     ReservationConflict,
     explicit_headcount,
+    reservation_ended,
+    reservation_constraints,
     validated_draft,
 )
 from app.utils.time_utils import now_china
@@ -58,8 +60,8 @@ def _parse_iso_date(value: str | None, field_name: str) -> str | None:
 
 
 def _hhmm_to_minutes(hhmm: str) -> int:
-    h, m = map(int, hhmm.split(":"))
-    return h * 60 + m
+    parsed = datetime.strptime(hhmm, "%H:%M")
+    return parsed.hour * 60 + parsed.minute
 
 
 def _minutes_to_hhmm(total: int) -> str:
@@ -75,9 +77,7 @@ def _duration_minutes(start_time: str, end_time: str) -> int:
 
 
 def _is_upcoming(res: Reservation, now_dt: datetime) -> bool:
-    today_str = now_dt.strftime("%Y-%m-%d")
-    now_hhmm = now_dt.strftime("%H:%M")
-    return res.date > today_str or (res.date == today_str and res.end_time > now_hhmm)
+    return not reservation_ended(res, now_dt)
 
 
 def _has_started(res: Reservation, now_dt: datetime) -> bool:
@@ -540,8 +540,8 @@ def analyze_reservation_detail(
         "replaced_by_reservation_id": replaced_by.id if replaced_by else None,
         "self_conflicts": related_conflicts,
         "coordination_requests": [serialize_coordination(c) for c in coord_rows],
-        "can_cancel": res.status in (0, 1),
-        "can_reschedule": res.status in (0, 1),
+        "can_cancel": res.status in (0, 1) and not reservation_ended(res, now_dt),
+        "can_reschedule": res.status in (0, 1) and not reservation_ended(res, now_dt),
     }
 
 
@@ -760,6 +760,7 @@ def analyze_maintenance_and_disruptions(
                 reschedule_meta = _make_reschedule_from(res, cancel_original=True)
                 for card in plan.get("recommendations", []):
                     card["reschedule_from"] = dict(reschedule_meta)
+                    card["plan_query"] = plan["planning"]["query"]
                     card["remark"] = res.remark or ""
                     card["changes"] = _describe_slot_changes(res, card)
                     try:
@@ -771,8 +772,9 @@ def analyze_maintenance_and_disruptions(
                     if checked.get("policy_notice"):
                         card["policy_notice"] = checked["policy_notice"]
                     alt_cards.append(card)
-                if primary_planning is None and plan.get("planning"):
+                if alt_cards and primary_planning is None and plan.get("planning"):
                     primary_planning = plan["planning"]
+                    primary_planning.update(reschedule_from=reschedule_meta, remark=res.remark or "")
             except BusinessException:
                 pass
 
@@ -807,6 +809,9 @@ def analyze_maintenance_and_disruptions(
     }
     if all_recommendations:
         result["recommendations"] = all_recommendations[:8]
+        if len({c["reschedule_from"]["reservation_id"] for c in all_recommendations}) > 1:
+            # 不同原单的搜索条件不能合并。点选卡片后再恢复对应的规划。
+            primary_planning = None
         result["planning"] = primary_planning or {
             "revision": uuid4().hex[:16],
             "replan": False,
@@ -956,6 +961,8 @@ def prepare_reschedule_plan_or_draft(
     if res.status not in (0, 1):
         return {"error": f"预约 #{res.id} 当前状态为「{STATUS_NAMES.get(res.status, '未知')}」，只有待审核或已通过的预约可以改期或变更资源"}
 
+    if reservation_ended(res):
+        return {"error": "预约已结束，无法改期，请另行提交新预约。"}
     orig_duration = _duration_minutes(res.start_time, res.end_time) or 60
     eff_duration = duration_minutes if duration_minutes is not None else orig_duration
     eff_remark = remark.strip() if remark is not None else (res.remark or "")
@@ -966,28 +973,42 @@ def prepare_reschedule_plan_or_draft(
     # 判断走“直接生成改期草稿”还是“智能搜索替代方案”
     has_multi_dates = bool(target_dates and len(target_dates) > 0)
     explicit_time = bool(start_time and start_time.strip())
+    if end_time and end_time.strip() and not explicit_time:
+        return {"error": "仅提供了结束时间，请补充开始时间，或用最晚结束时间搜索可用时段。"}
+    target_lab = db.get(Lab, new_lab_id) if new_lab_id is not None else None
+    if new_lab_id is not None and target_lab is None:
+        return {"error": "目标实验室不存在"}
+    changing_device_lab = (res.equipment_id is not None and new_equipment_id is None
+                           and new_lab_id is not None and new_lab_id != res.lab_id)
     want_search = (
         search_alternatives
         or has_multi_dates
-        or (not explicit_time and not end_time)
+        or not explicit_time
+        or changing_device_lab
         or (bool(lab_keyword.strip()) and new_lab_id is None)
         or (bool(equipment_keyword.strip()) and new_equipment_id is None)
     )
 
+    if explicit_time:
+        dest_start = start_time.strip()
+        try:
+            s_min = _hhmm_to_minutes(dest_start)
+            if end_time and end_time.strip():
+                eff_duration = _hhmm_to_minutes(end_time.strip()) - s_min
+                if duration_minutes is not None and duration_minutes != eff_duration:
+                    return {"error": "起止时间与指定时长不一致，请核对。"}
+        except ValueError:
+            return {"error": "时间格式错误，请使用 HH:mm"}
+        if eff_duration <= 0 or s_min + eff_duration >= 1440:
+            return {"error": "结束时间必须晚于开始时间，且不能跨天。"}
+        dest_start = _minutes_to_hhmm(s_min)
+        dest_end = _minutes_to_hhmm(s_min + eff_duration)
+        if want_search and not search_alternatives:
+            # 换设备需要通过搜索核实，精确时段仍是硬约束。
+            earliest_start, latest_end = dest_start, dest_end
+
     if not want_search:
         dest_date = _parse_iso_date(target_date, "目标日期") or res.date
-        dest_start = start_time.strip()
-        if end_time and end_time.strip():
-            dest_end = end_time.strip()
-        else:
-            try:
-                s_min = _hhmm_to_minutes(dest_start)
-            except ValueError:
-                return {"error": "开始时间格式错误，请使用 HH:mm"}
-            e_min = s_min + eff_duration
-            if e_min >= 1440:
-                return {"error": "改期后的结束时间跨天，请调整开始时间或时长"}
-            dest_end = _minutes_to_hhmm(e_min)
 
         dest_eq_id = new_equipment_id if new_equipment_id is not None else res.equipment_id
         if new_equipment_id is not None:
@@ -997,9 +1018,6 @@ def prepare_reschedule_plan_or_draft(
             dest_lab_id = new_lab_id if new_lab_id is not None else eq_obj.lab_id
         else:
             dest_lab_id = new_lab_id if new_lab_id is not None else res.lab_id
-            # 如果用户换了新实验室但没指定新设备，而原预约是设备预约，需要提醒或改为搜替代
-            if new_lab_id is not None and new_lab_id != res.lab_id and res.equipment_id is not None:
-                dest_eq_id = None
 
         if (
             dest_date == res.date
@@ -1029,6 +1047,10 @@ def prepare_reschedule_plan_or_draft(
             )
         except ReservationConflict as err:
             # 目标时段不可用时，复用恢复引擎查找最小变动备选，并保留 reschedule_from
+            lab = target_lab or db.get(Lab, dest_lab_id)
+            device = db.get(Equipment, dest_eq_id) if dest_eq_id is not None else None
+            draft_input.update(lab_name=lab.name if lab else f"实验室#{dest_lab_id}",
+                               equipment_name=device.name if device else None)
             return recover_plan(db, draft_input, err, user_id=user_id)
         except BusinessException as err:
             return {"error": err.message}
@@ -1061,23 +1083,22 @@ def prepare_reschedule_plan_or_draft(
         resource_type = "equipment"
         eff_eq_kw = equipment_keyword.strip()
         eff_lab_kw = lab_keyword.strip()
-    elif res.equipment_id is not None and not lab_keyword.strip() and new_lab_id is None:
+    elif res.equipment_id is not None:
         resource_type = "equipment"
         eff_eq_kw = res.equipment.name if res.equipment else ""
+        if not eff_eq_kw:
+            return {"error": "原设备信息缺失，请明确指定替代设备。"}
         # 如果原设备当前处于维修状态，放开实验室限定以查找同类可用设备；否则优先保持原实验室
-        if res.equipment and res.equipment.status != 1:
+        if lab_keyword.strip():
+            eff_lab_kw = lab_keyword.strip()
+        elif res.equipment and res.equipment.status != 1:
             eff_lab_kw = ""
         else:
             eff_lab_kw = res.lab.name if res.lab else ""
     else:
         resource_type = "lab"
         eff_eq_kw = ""
-        if new_lab_id is not None:
-            lab_obj = db.get(Lab, new_lab_id)
-            if lab_obj is None:
-                return {"error": "目标实验室不存在"}
-            eff_lab_kw = lab_obj.name
-        elif lab_keyword.strip():
+        if lab_keyword.strip():
             eff_lab_kw = lab_keyword.strip()
         elif target_date or has_multi_dates or earliest_start or latest_end:
             # 仅改期未要求换实验室时，优先保持原实验室（若原实验室仍开放）
@@ -1085,9 +1106,11 @@ def prepare_reschedule_plan_or_draft(
         else:
             eff_lab_kw = ""
 
+    if target_lab:
+        eff_lab_kw = target_lab.name
     plan_query = {
         "resource_type": resource_type,
-        "duration_minutes": max(30, min(480, eff_duration)),
+        "duration_minutes": eff_duration,
         "lab_keyword": eff_lab_kw,
         "equipment_keyword": eff_eq_kw,
         "min_capacity": eff_min_cap,
@@ -1120,8 +1143,51 @@ def prepare_reschedule_plan_or_draft(
     except BusinessException as err:
         return {"error": err.message}
 
+    return _reschedule_cards(db, res, plan, reschedule_meta, eff_remark,
+                             new_lab_id=new_lab_id, new_equipment_id=new_equipment_id)
+
+
+def direct_reschedule_query(draft: dict) -> dict:
+    """直接指定时段的草稿没有初始搜索条件。仅在用户主动重排时重建。"""
+    return {
+        "resource_type": "equipment" if draft.get("equipment_id") else "lab",
+        "reservation_date": draft["date"],
+        "duration_minutes": _duration_minutes(draft["start_time"], draft["end_time"]),
+        "preferred_start_time": draft["start_time"],
+        "equipment_keyword": draft.get("equipment_name") or "",
+        "lab_keyword": draft["lab_name"],
+        **reservation_constraints(draft),
+    }
+
+
+def replan_reschedule(db, user_id, source, remark, query, *, lock_window):
+    """原预约只来自已保存的任务或草稿。禁止把排除占用的 ID 交给模型指定。"""
+    res = db.get(Reservation, source.get("reservation_id"))
+    if res is None or res.user_id != user_id or res.status not in (0, 1) or reservation_ended(res):
+        return {"error": "原预约已失效或已结束，无法继续改期。请重新查询我的预约。"}
+    if query.get("date_mode") == "all" or query.get("resource_type") == "bundle":
+        return {"error": "一次改期只能替换一笔预约，请选择单个时段或单日备选。"}
+    if res.equipment_id is not None and (query.get("resource_type") != "equipment"
+                                         or not query.get("equipment_keyword", "").strip()):
+        return {"error": "设备改期需保留设备需求，请明确替代设备。"}
+    cancel = source.get("cancel_original", True)
+    plan = reservation_planner.build_slot_plan(
+        db, query, replan=True, lock_window=lock_window, exclude_reservation_id=res.id if cancel else None
+    )
+    return _reschedule_cards(db, res, plan, _make_reschedule_from(res, cancel_original=cancel),
+                             remark if remark is not None else res.remark or "")
+
+
+def _reschedule_cards(db, res, plan, reschedule_meta, eff_remark, *, new_lab_id=None, new_equipment_id=None):
+    """初次搜索和后续重排共享原单关联、校验和确认语义。"""
+    cancel_original = reschedule_meta["cancel_original"]
+    exclude_id = res.id if cancel_original else None
     cards: list[dict] = []
     for card in plan["recommendations"]:
+        if new_lab_id is not None and card["lab_id"] != new_lab_id:
+            continue
+        if new_equipment_id is not None and card.get("equipment_id") != new_equipment_id:
+            continue
         # 跳过与原预约完全一样的槽位
         if (
             card["date"] == res.date
@@ -1136,7 +1202,7 @@ def prepare_reschedule_plan_or_draft(
         card["changes"] = _describe_slot_changes(res, card)
         try:
             checked = validated_draft(
-                db, card, user_id, exclude_reservation_id=exclude_id
+                db, card, res.user_id, exclude_reservation_id=exclude_id
             )
         except BusinessException:
             continue
@@ -1146,17 +1212,19 @@ def prepare_reschedule_plan_or_draft(
         cards.append(card)
 
     plan["recommendations"] = cards
-    plan["planning"]["reschedule_from"] = reschedule_meta
+    plan["planning"].update(reschedule_from=reschedule_meta, remark=eff_remark)
     if cards:
+        action = "取消原预约" if cancel_original else "保留原预约"
         plan["message"] = (
             f"已为预约 #{res.id} 找到 {len(cards)} 个安全改期/替代方案（原预约当前保持不变）。"
-            "选择任一方案后将生成改期确认卡片，需你确认后才会提交新申请并取消原预约。"
+            f"选择任一方案后将生成改期确认卡片，需你确认后才会提交新申请并{action}。"
         )
     else:
         plan["message"] = (
             f"暂未找到符合条件的替代时段或资源（原预约 #{res.id} 未做任何改动）。"
             "可放宽日期、时间窗口或更换实验室后再试。"
         )
+    plan["planning"]["message"] = plan["message"]
     return plan
 
 

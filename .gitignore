@@ -21,6 +21,7 @@ dist/
 deploy/milvus/volumes/
 backend/uploads/*
 !backend/uploads/.gitkeep
+demo_attachments/
 *.db
 *.sqlite
 *.sqlite3

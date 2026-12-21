@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -19,6 +20,7 @@ from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import MessagesState, START, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
+from pydantic import ValidationError
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -47,7 +49,9 @@ from app.ai_tools import (
 )
 from app.common.exception import BusinessException
 from app.config import BASE_DIR, settings
+from app.database import SessionLocal
 from app.services.ai_memory_service import format_user_memory_context
+from app.services.reservation_lifecycle import direct_reschedule_query, replan_reschedule
 from app.services.reservation_service import explicit_headcount
 from app.utils.time_utils import today_china_str
 
@@ -107,6 +111,7 @@ class ChatState(MessagesState):
     constraints: dict
     user_memory: dict | None
     recent_reservations: list[dict]
+    attachment_context: str
 
 
 @lru_cache(maxsize=1)
@@ -322,7 +327,12 @@ def _plan_request(request):
                      if m.type == "human"), "")
     args = dict(call["args"])
     if args.get("replan") is True:
-        previous = request.state.get("constraints") or (request.state.get("active_draft") or {}).get("plan_query")
+        draft = request.state.get("active_draft") or {}
+        previous = request.state.get("constraints")
+        if not previous and not request.state.get("recommendations"):
+            previous = draft.get("plan_query")
+            if not previous and draft.get("reschedule_from"):
+                previous = direct_reschedule_query(draft)
         if not previous:
             return ToolMessage(
                 name=call["name"], tool_call_id=call["id"], status="error",
@@ -350,12 +360,42 @@ def _plan_request(request):
     return request.override(tool_call={**call, "args": args})
 
 
+def _reschedule_context(request):
+    call = request.tool_call
+    if call["name"] != "recommend_reservation_slots" or call["args"].get("replan") is not True:
+        return None
+    state = request.state
+    context = state.get("active_task") if state.get("constraints") else state.get("active_draft")
+    return context if (context or {}).get("reschedule_from") else None
+
+
+def _local_reschedule(request, context):
+    """带原单的重排在本地核验所有权，不向通用 MCP 接口开放预约排除参数。"""
+    call = request.tool_call
+    try:
+        query = recommend_reservation_slots.args_schema.model_validate(call["args"]).model_dump()
+        query.pop("replan")
+        lock_window = query.pop("lock_window")
+        with SessionLocal() as db:
+            result = replan_reschedule(db, request.state.get("user_id"), context["reschedule_from"],
+                                       context.get("remark"), query, lock_window=lock_window)
+    except ValidationError:
+        result = {"error": "改期规划参数格式错误，请核对日期、时间和资源条件。"}
+    except BusinessException as err:
+        result = {"error": err.message}
+    return ToolMessage(name=call["name"], tool_call_id=call["id"],
+                       content=json.dumps(result, ensure_ascii=False))
+
+
 def run_tool_with_verified_id(request, execute):
     error_msg = _check_verified_id(request)
     if error_msg is not None:
         return error_msg
     planned = _plan_request(request)
-    return planned if isinstance(planned, ToolMessage) else execute(planned)
+    if isinstance(planned, ToolMessage):
+        return planned
+    context = _reschedule_context(planned)
+    return _local_reschedule(planned, context) if context else execute(planned)
 
 
 async def arun_tool_with_verified_id(request, execute):
@@ -363,7 +403,12 @@ async def arun_tool_with_verified_id(request, execute):
     if error_msg is not None:
         return error_msg
     planned = _plan_request(request)
-    return planned if isinstance(planned, ToolMessage) else await execute(planned)
+    if isinstance(planned, ToolMessage):
+        return planned
+    context = _reschedule_context(planned)
+    if context:
+        return await asyncio.to_thread(_local_reschedule, planned, context)
+    return await execute(planned)
 
 
 def _format_working_memory_context(state: ChatState) -> str:
@@ -383,6 +428,10 @@ def _format_working_memory_context(state: ChatState) -> str:
     lines = ["当前会话任务工作记忆（服务端实时维护，修改草稿、指代已有预约或选定推荐方案时请以此为准）："]
     if isinstance(active_task, dict) and active_task.get("stage"):
         lines.append(f"- 任务阶段：{active_task.get('type', '')} / {active_task.get('stage')}")
+        source = active_task.get("reschedule_from")
+        if source and state.get("constraints"):
+            action = "取消" if source.get("cancel_original", True) else "保留"
+            lines.append(f"- 正在为预约 #{source['reservation_id']} 搜索改期方案，确认后{action}原单。调整条件请用 replan=true。")
 
     if (active_task or {}).get("recovery"):
         failure = active_task["recovery"]
@@ -498,6 +547,8 @@ def _merge_candidates(batches: list[dict]) -> list[dict]:
                                                "end_time", "min_capacity", "earliest_start",
                                                "latest_end", "duration_minutes"))
             key += (item.get("bundle"), json.dumps(item.get("sessions"), sort_keys=True))
+            source = item.get("reschedule_from") or {}
+            key += (source.get("reservation_id"), source.get("cancel_original"))
             if key not in seen:
                 seen.add(key)
                 card = {**item, "rank": len(cards) + 1}
@@ -583,7 +634,7 @@ def _sync_task_state_node(state: ChatState) -> dict:
                 recs = _merge_candidates(batches)
                 updates["recommendations"] = recs
                 planning = batches[0].get("planning", {}) if len(batches) == 1 else {}
-                updates["constraints"] = (planning.get("query") or dict(call_args_by_id.get(msg.tool_call_id, {}))
+                updates["constraints"] = (planning.get("query", dict(call_args_by_id.get(msg.tool_call_id, {})))
                                           if len(batches) == 1 else {})
                 if planning.get("replan"):
                     updates["active_draft"] = None
@@ -593,6 +644,9 @@ def _sync_task_state_node(state: ChatState) -> dict:
                     "multiple_batches": len(batches) > 1,
                     "count": len(recs),
                 }
+                if planning.get("reschedule_from"):
+                    updates["active_task"].update(reschedule_from=planning["reschedule_from"],
+                                                  remark=planning.get("remark"))
                 if planning.get("recovery"):
                     failure = planning["recovery"]
                     updates["active_task"].update(type="reservation_recovery", stage=failure["status"],
@@ -672,6 +726,7 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
             + f"\n\n当前日期（中国标准时间）：{current_date}\n"
             + format_user_memory_context(memory)
             + _format_working_memory_context(state)
+            + (state.get("attachment_context") or "")
         )
         notices = state.get("outbox_notices") or []
         if notices:

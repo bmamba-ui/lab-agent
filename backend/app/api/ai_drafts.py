@@ -37,7 +37,7 @@ from app.services.ai_session_service import (
     _supersede_pending_drafts,
     sync_pending_outbox_for_session,
 )
-from app.services.reservation_service import ReservationConflict, validated_draft
+from app.services.reservation_service import ReservationConflict, require_unfinished, validated_draft
 from app.services.reservation_recovery import recover_plan
 from app.utils.time_utils import now_china
 
@@ -415,6 +415,7 @@ async def confirm_draft(
                     code=400, message="只有待审核、已通过的预约可以取消"
                 )
 
+            require_unfinished(reservation)
             reservation.status = 3
             released_event_payload = {
                 "reservation_id": reservation.id,

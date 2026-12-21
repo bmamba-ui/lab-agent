@@ -127,5 +127,7 @@ def recover_plan(db, data, conflict, *, source_id=None, draft_id=None, user_id=N
     if "整组未提交" not in conflict.message:
         text = f"{conflict.message.rstrip('。')}。未提交任何申请。{guidance}"
     result["planning"].update(query=query, recovery=recovery, replan=False, message=text)
+    if isinstance(reschedule_from, dict):
+        result["planning"].update(reschedule_from=reschedule_from, remark=data.get("remark", ""))
     return {"message": text, "planning": result["planning"], "recommendations": cards}
 

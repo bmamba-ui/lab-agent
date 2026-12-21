@@ -50,6 +50,12 @@ jobs:
       - name: Check admin analytics, RBAC isolation, what-if simulation and safe SQL
         run: python backend/tests/test_agent_phase6.py
 
+      - name: Check rescheduling consistency and background task authorization
+        run: python backend/tests/test_agent_phase7.py
+
+      - name: Check multimodal document/image parsing, Vision fallback and injection guard
+        run: python backend/tests/test_agent_multimodal.py
+
   frontend-ci:
     name: Frontend Build & Smoke Check
     runs-on: ubuntu-latest

@@ -25,6 +25,11 @@ from app.api.ai_admin import (
     get_admin_utilization_analysis,
     router as admin_analytics_router,
 )
+from app.api.ai_attachments import (
+    delete_ai_attachment,
+    router as attachments_router,
+    upload_ai_attachment,
+)
 from app.api.ai_chat import (
     _prepare_chat_execution,
     chat,
@@ -90,6 +95,7 @@ router.include_router(drafts_router)
 router.include_router(meta_router)
 router.include_router(proactive_router)
 router.include_router(admin_analytics_router)
+router.include_router(attachments_router)
 
 
 def __getattr__(name: str):
@@ -117,6 +123,7 @@ __all__ = [
     "close_checkpointer",
     "confirm_draft",
     "create_ai_session",
+    "delete_ai_attachment",
     "delete_ai_session",
     "delete_my_ai_memory",
     "dismiss_draft",
@@ -144,4 +151,5 @@ __all__ = [
     "select_recommendation",
     "sync_pending_outbox_for_session",
     "update_my_ai_memory",
+    "upload_ai_attachment",
 ]

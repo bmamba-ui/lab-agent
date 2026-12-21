@@ -25,6 +25,11 @@ from app.models.ai_session import AiMessage, AiSession
 from app.models.user import User
 from app.schemas.ai import ChatRequest
 from app.services.ai_observability import TraceCollector
+from app.services.multimodal_service import (
+    format_attachments_for_prompt,
+    load_owned_attachments,
+    serialize_attachment,
+)
 from app.services.ai_session_service import (
     _get_session_lock,
     _get_user_session_or_404,
@@ -45,7 +50,10 @@ def encode_sse(payload: dict) -> str:
 
 def _prepare_chat_execution(data: ChatRequest, user_id: int, user_role: str = "student"):
     """解析请求并决定走「持久化会话模式」还是「旧版无状态兼容模式」。"""
-    use_persistent = data.session_id is not None or data.message is not None
+    has_attachments = bool(data.attachment_ids)
+    use_persistent = (
+        data.session_id is not None or data.message is not None or has_attachments
+    )
 
     if not use_persistent:
         if not data.messages:
@@ -60,7 +68,12 @@ def _prepare_chat_execution(data: ChatRequest, user_id: int, user_role: str = "s
             history.append({"role": m.role, "content": text})
         return (
             graph,
-            {"messages": history, "user_id": user_id, "user_role": user_role},
+            {
+                "messages": history,
+                "user_id": user_id,
+                "user_role": user_role,
+                "attachment_context": "",
+            },
             {"recursion_limit": 24},
             None,
             None,
@@ -70,13 +83,27 @@ def _prepare_chat_execution(data: ChatRequest, user_id: int, user_role: str = "s
         user_text = data.message.strip()
     elif data.messages and data.messages[-1].role == "user":
         user_text = data.messages[-1].content.strip()
+    elif has_attachments:
+        user_text = ""
     else:
         raise BusinessException(code=400, message="请提供本轮用户消息")
 
-    if not user_text:
+    if not user_text and not has_attachments:
         raise BusinessException(code=400, message="消息内容不能为空")
 
     with SessionLocal() as db:
+        attachments = (
+            load_owned_attachments(db, user_id, data.attachment_ids)
+            if has_attachments
+            else []
+        )
+        attachment_meta = [serialize_attachment(a) for a in attachments]
+        attachment_context = format_attachments_for_prompt(attachments)
+
+        if not user_text and attachments:
+            names = "、".join(a.filename for a in attachments[:3])
+            user_text = f"我上传了附件（{names}），请结合附件内容帮我分析并给出下一步建议。"
+
         if data.session_id is not None:
             session = _get_user_session_or_404(db, data.session_id, user_id)
             if session.title == "新对话":
@@ -90,7 +117,21 @@ def _prepare_chat_execution(data: ChatRequest, user_id: int, user_role: str = "s
             db.add(session)
             db.flush()
 
-        db.add(AiMessage(session_id=session.id, role="user", content=user_text))
+        user_msg = AiMessage(
+            session_id=session.id,
+            role="user",
+            content=user_text,
+            attachments_json=(
+                json.dumps(attachment_meta, ensure_ascii=False)
+                if attachment_meta
+                else None
+            ),
+        )
+        db.add(user_msg)
+        db.flush()
+        for att in attachments:
+            att.session_id = session.id
+            att.message_id = user_msg.id
         db.commit()
         session_id = session.id
         session_title = session.title
@@ -102,6 +143,7 @@ def _prepare_chat_execution(data: ChatRequest, user_id: int, user_role: str = "s
             "messages": [{"role": "user", "content": user_text}],
             "user_id": user_id,
             "user_role": user_role,
+            "attachment_context": attachment_context,
         },
         {"configurable": {"thread_id": thread_id}, "recursion_limit": 24},
         session_id,

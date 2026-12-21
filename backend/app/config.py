@@ -16,8 +16,13 @@ ALLOWED_EXTENSIONS = {
     ".pdf",
     ".doc",
     ".docx",
+    ".ppt",
+    ".pptx",
     ".xls",
     ".xlsx",
+    ".md",
+    ".txt",
+    ".csv",
     ".zip",
 }
 MAX_FILE_SIZE = 100 * 1024 * 1024  # 100 MB，单位是字节
@@ -33,13 +38,17 @@ class Settings(BaseSettings):
     LLM_API_KEY: str
     LLM_BASE_URL: str = "https://api.deepseek.com"
     LLM_MODEL: str = "deepseek-flash"
+    # 多模态视觉模型配置（OpenAI 兼容接口，例如阿里云百炼 qwen3-vl-plus / 智谱 glm-4v-plus）
+    VISION_API_KEY: str = ""
+    VISION_BASE_URL: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    VISION_MODEL: str = "qwen3-vl-plus"
     # Milvus默认运行在本机的19530端口
     MILVUS_URI: str = "http://127.0.0.1:19530"
     CHECKPOINT_DATABASE_URL: str = ""
     USE_MCP_TOOLS: bool = False
 
     model_config = SettingsConfigDict(
-        env_file=BASE_DIR / ".env", env_file_encoding="utf-8"
+        env_file=BASE_DIR / ".env", env_file_encoding="utf-8", extra="ignore"
     )
 
 

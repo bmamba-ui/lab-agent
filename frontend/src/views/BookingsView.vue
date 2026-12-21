@@ -153,7 +153,7 @@ onMounted(loadReservations)
         <el-table-column label="操作" width="140">
           <template #default="{ row }">
             <button
-              v-if="row.status === 0 || row.status === 1"
+              v-if="row.can_cancel"
               type="button"
               class="secondary-button"
               :disabled="cancellingId !== null"

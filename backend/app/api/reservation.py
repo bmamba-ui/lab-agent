@@ -24,7 +24,7 @@ from app.services.reservation_lifecycle import (
     COORDINATION_TYPE_NAMES,
     serialize_coordination,
 )
-from app.services.reservation_service import validate_reservation_rules
+from app.services.reservation_service import require_unfinished, reservation_ended, validate_reservation_rules
 from app.utils.time_utils import now_china
 from sqlalchemy import or_, and_
 from datetime import datetime
@@ -173,6 +173,7 @@ def get_my_reservation(
         .all()
     )
     records = []
+    current_time = now_china()
     for reservation in reservations:
         records.append(
             {
@@ -203,6 +204,7 @@ def get_my_reservation(
                     else None
                 ),
                 "rescheduled_from_id": reservation.rescheduled_from_id,
+                "can_cancel": reservation.status in (0, 1) and not reservation_ended(reservation, current_time),
             }
         )
     return Response.success(data={"list": records, "total": total})
@@ -237,6 +239,7 @@ def cancel_reservation(
             message="当前预约状态不允许取消",
         )
 
+    require_unfinished(reservation)
     # 更新时再次检查状态，避免覆盖另一个管理员刚做出的拒绝结果。
     updated = (
         db.query(Reservation)

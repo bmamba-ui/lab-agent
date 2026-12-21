@@ -10,6 +10,17 @@ from app.models.user import User
 from app.utils.time_utils import now_china
 
 
+def reservation_ended(reservation: Reservation, now: datetime | None = None) -> bool:
+    """预约时间以北京时间、ISO 日期和 HH:mm 存储，结束边界也属于历史记录。"""
+    now = now or now_china()
+    return (reservation.date, reservation.end_time) <= (now.date().isoformat(), now.strftime("%H:%M"))
+
+
+def require_unfinished(reservation: Reservation) -> None:
+    if reservation_ended(reservation):
+        raise BusinessException(code=400, message="预约已结束，无法取消或改期，请另行提交新预约。")
+
+
 def build_active_resource_reservations_query(
     db: Session,
     *,
@@ -146,13 +157,18 @@ def validated_draft(
 ) -> dict:
     """仅展开服务端候选或已保存草稿。整组完成校验前不写入任何预约。"""
     reschedule_from = data.get("reschedule_from")
-    if (
-        exclude_reservation_id is None
-        and isinstance(reschedule_from, dict)
-        and reschedule_from.get("cancel_original", True)
-        and type(reschedule_from.get("reservation_id")) is int
-    ):
-        exclude_reservation_id = reschedule_from["reservation_id"]
+    if isinstance(reschedule_from, dict):
+        source = db.get(Reservation, reschedule_from.get("reservation_id"))
+        if source is None or source.user_id != user_id or source.status not in (0, 1):
+            raise BusinessException(code=400, message="原预约已失效，无法继续改期。")
+        require_unfinished(source)
+        if data.get("items") or data.get("sessions") or data.get("bundle"):
+            raise BusinessException(code=400, message="单笔改期不支持整组预约，请单独选择一个时段。")
+        if source.equipment_id is not None and data.get("equipment_id") is None:
+            raise BusinessException(code=400, message="设备预约改期需要指定替代设备，不能自动改为整间实验室。")
+        if all(getattr(source, k) == data.get(k) for k in ("date", "start_time", "end_time", "lab_id", "equipment_id")):
+            raise BusinessException(code=400, message="与原预约完全一致，无需改期。")
+        exclude_reservation_id = source.id if reschedule_from.get("cancel_original", True) else None
     rows = data.get("items")
     if rows is None:
         rows = []
