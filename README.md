@@ -91,16 +91,25 @@ flowchart LR
 
 ## 四、产品效果演示
 
-> 当前前端已升级为 **Claude / Antigravity 风格暖米白极简浅色界面**（居中单卡片登录页、无大块深色压迫感、全高沉浸式 AI 助手工作台、管理端预约审核与协调申请双 Tab 闭环）。以下为核心交互流程示意图：
+> 全站采用 **Claude / Antigravity 风格暖米白极简浅色界面**（居中悬浮登录页、全高沉浸式 AI 助手工作台、无压迫感暖灰画布与暖陶橙低饱和点缀）。
 
-### 1. 跨实验室智能规划 + 结构化交互推荐卡片（一键选方案零 LLM 开销）
-![结构化智能推荐卡片](docs/images/smart-recommendation-cards.jpg)
+### 1. 极简居中登录页
+![极简居中登录页](docs/images/login-minimal.jpg)
 
-### 2. 多重约束求解（容量最贴合排序 + 自动绕开已占时段）
-![容量约束与冲突绕开规划](docs/images/capacity-conflict-planning.png)
+### 2. 多模态排期截图理解 + 多目标智能规划推荐卡片
+![多模态排期理解与推荐卡片](docs/images/multimodal-planning-cards.jpg)
 
-### 3. 时段冲突拦截 + 最近首尾相接备选推荐
-![冲突拦截与备选推荐](docs/images/conflict-alternative-slots.png)
+### 3. 多轮增量重排（人数约束变更，自动继承时间与楼栋偏好）
+![多轮增量约束重排](docs/images/multi-turn-replan.jpg)
+
+### 4. 多模态故障报错识别 + Agentic RAG 规章溯源 + 资源协调申请确认卡片
+![故障识别RAG溯源与协调申请卡片](docs/images/disruption-rag-coordination.jpg)
+
+### 5. 主动式 Agent 后台监控任务与站内提醒抽屉
+![主动式后台监控与站内提醒](docs/images/proactive-monitoring-drawer.jpg)
+
+### 6. 管理端智能运营分析报告与可视化图表（`Admin Agent` 只读分析）
+![管理端运营分析报告与内联图表](docs/images/admin-analytics-report.jpg)
 
 ---
 
