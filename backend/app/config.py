@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     ANALYTICS_READONLY_DATABASE_URL: str = ""
     ANALYTICS_SQL_TIMEOUT_SECONDS: float = 3.0
     USE_MCP_TOOLS: bool = False
+    ENABLE_PROGRESSIVE_SKILLS: bool = True
+    ENABLE_DYNAMIC_TOOL_ROUTING: bool = True
 
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env", env_file_encoding="utf-8", extra="ignore"

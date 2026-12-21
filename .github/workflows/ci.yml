@@ -59,6 +59,12 @@ jobs:
       - name: Check admin report consistency, AST SQL guard, audit log and coordination loop
         run: python backend/tests/test_agent_phase9.py
 
+      - name: Check unified TaskContext, progressive Skills, dynamic tool routing and V6 DB-verified eval
+        run: python backend/tests/test_agent_phase10.py
+
+      - name: Run V6 DB-verified evaluation suite (offline mode)
+        run: python backend/eval/v6/suite_v6.py --mode offline
+
       - name: Check multimodal document/image parsing, Vision fallback and injection guard
         run: python backend/tests/test_agent_multimodal.py
 

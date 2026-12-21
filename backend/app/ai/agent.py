@@ -26,6 +26,13 @@ from psycopg_pool import AsyncConnectionPool
 
 from app.ai.response_guard import safe_reply
 from app.ai.prompts import ADMIN_PROMPT_APPENDIX, SYSTEM_PROMPT, TOOLS_LABELS
+from app.ai.skills import get_skill_registry
+from app.ai.task_context import (
+    build_task_context_from_state,
+    format_task_context_header,
+    sync_task_context_after_tools,
+)
+from app.ai.tool_router import select_tools_for_turn
 from app.ai_tools import (
     admin_business_analytics,
     admin_readonly_sql_query,
@@ -112,6 +119,8 @@ class ChatState(MessagesState):
     user_memory: dict | None
     recent_reservations: list[dict]
     attachment_context: str
+    task_context: dict | None
+    routing_decision: dict | None
 
 
 @lru_cache(maxsize=1)
@@ -366,7 +375,15 @@ def _reschedule_context(request):
         return None
     state = request.state
     context = state.get("active_task") if state.get("constraints") else state.get("active_draft")
-    return context if (context or {}).get("reschedule_from") else None
+    if (context or {}).get("reschedule_from"):
+        return context
+    task_ctx = build_task_context_from_state(state)
+    if task_ctx.source_reservation is not None:
+        return {
+            "reschedule_from": task_ctx.source_reservation.model_dump(mode="json"),
+            "remark": task_ctx.remark or task_ctx.source_reservation.remark,
+        }
+    return None
 
 
 def _local_reschedule(request, context):
@@ -417,15 +434,19 @@ def _format_working_memory_context(state: ChatState) -> str:
     recs = state.get("recommendations") or []
     active_task = state.get("active_task")
     recent_res = state.get("recent_reservations") or []
+    task_ctx = build_task_context_from_state(state)
 
     has_active_draft = isinstance(active_draft, dict) and bool(active_draft)
     has_recs = isinstance(recs, list) and len(recs) > 0
     has_recent = isinstance(recent_res, list) and len(recent_res) > 0
     query = state.get("constraints") or (active_draft or {}).get("plan_query")
-    if not has_active_draft and not has_recs and not query and not has_recent:
+    if not has_active_draft and not has_recs and not query and not has_recent and task_ctx.stage == "idle":
         return ""
 
     lines = ["当前会话任务工作记忆（服务端实时维护，修改草稿、指代已有预约或选定推荐方案时请以此为准）："]
+    ctx_header = format_task_context_header(task_ctx)
+    if ctx_header:
+        lines.append(ctx_header)
     if isinstance(active_task, dict) and active_task.get("stage"):
         lines.append(f"- 任务阶段：{active_task.get('type', '')} / {active_task.get('stage')}")
         source = active_task.get("reschedule_from")
@@ -687,6 +708,11 @@ def _sync_task_state_node(state: ChatState) -> dict:
 
     if updates.get("active_draft"):
         updates.update(recommendations=[], constraints={})
+    updates["task_context"] = sync_task_context_after_tools(
+        state,
+        updates,
+        tool_names=[m.name for m in recent_tool_msgs if m.name],
+    )
     return updates
 
 
@@ -709,23 +735,77 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
     node_tools = admin_active_tools
 
     cached_base_model = None
-    cached_bound_student = None
-    cached_bound_admin = None
+    bound_cache: dict[tuple[str, ...], object] = {}
+    last_stateful_key: tuple[str, ...] | None = None
+
+    def _current_turn_signals(messages: list) -> tuple[str, bool, set[str]]:
+        last_user = ""
+        had_error = False
+        called_names: set[str] = set()
+        for msg in reversed(messages):
+            if isinstance(msg, HumanMessage) or getattr(msg, "type", None) == "human":
+                last_user = str(getattr(msg, "content", "") or "")
+                break
+            if isinstance(msg, ToolMessage):
+                if msg.name:
+                    called_names.add(msg.name)
+                if msg.status == "error":
+                    had_error = True
+                else:
+                    parsed = parse_tool_content_json(msg.content)
+                    if isinstance(parsed, dict) and "error" in parsed:
+                        had_error = True
+        return last_user, had_error, called_names
 
     async def _chat_node(state: ChatState):
-        nonlocal cached_base_model, cached_bound_student, cached_bound_admin
+        nonlocal cached_base_model, bound_cache, last_stateful_key
         current_date = today_china_str()
-        is_admin = state.get("user_role") == "admin"
+        user_role = state.get("user_role") or "student"
+        is_admin = user_role == "admin"
         memory = state.get("user_memory")
         if (not isinstance(memory, dict) or type(memory.get("userId")) is not int
                 or memory["userId"] != state.get("user_id")):
             memory = None
+
+        last_user_query, had_tool_error, current_turn_tools = _current_turn_signals(state["messages"])
+        task_ctx = build_task_context_from_state(state)
+        has_attachments = bool((state.get("attachment_context") or "").strip())
+
+        selected_skills = []
+        skill_prompt = ""
+        if settings.ENABLE_PROGRESSIVE_SKILLS:
+            registry = get_skill_registry()
+            selected_skills = registry.select_skills(
+                user_query=last_user_query,
+                task_context=task_ctx,
+                user_role=user_role,
+                has_attachments=has_attachments,
+                max_skills=2,
+            )
+            skill_prompt = registry.render_skill_context(selected_skills)
+
+        selected_tools, routing = select_tools_for_turn(
+            user_query=last_user_query,
+            task_context=task_ctx,
+            user_role=user_role,
+            all_tools=admin_active_tools,
+            admin_tool_names=ADMIN_TOOL_NAMES,
+            selected_skills=selected_skills,
+            has_attachments=has_attachments,
+            had_tool_error_this_turn=had_tool_error,
+            current_turn_tools=current_turn_tools,
+            enabled=settings.ENABLE_DYNAMIC_TOOL_ROUTING,
+        )
+        task_ctx.active_skills = [s.metadata.name for s in selected_skills]
+        task_ctx.selected_tools = [t.name for t in selected_tools]
+
         system_content = (
             SYSTEM_PROMPT
             + (ADMIN_PROMPT_APPENDIX if is_admin else "")
             + f"\n\n当前日期（中国标准时间）：{current_date}\n"
             + format_user_memory_context(memory)
             + _format_working_memory_context(state)
+            + skill_prompt
             + (state.get("attachment_context") or "")
         )
         notices = state.get("outbox_notices") or []
@@ -757,15 +837,27 @@ def build_agent_graph(tools: list | None = None, checkpointer=None):
         base_model = get_base_chat_model()
         if base_model is not cached_base_model:
             cached_base_model = base_model
-            cached_bound_student = base_model.bind_tools(active_tools)
-            cached_bound_admin = base_model.bind_tools(admin_active_tools)
-        bound = cached_bound_admin if is_admin else cached_bound_student
-        answer = await bound.ainvoke(model_input_messages)
+            bound_cache = {}
+            last_stateful_key = None
+
+        tool_key = tuple(t.name for t in selected_tools)
+        cached_bound = bound_cache.get(tool_key)
+        if cached_bound is None or (cached_bound is base_model and last_stateful_key != tool_key):
+            cached_bound = base_model.bind_tools(selected_tools)
+            bound_cache[tool_key] = cached_bound
+            if cached_bound is base_model:
+                last_stateful_key = tool_key
+
+        answer = await cached_bound.ainvoke(model_input_messages)
         if not answer.tool_calls and isinstance(answer.content, str) and answer.content.strip():
             guarded = safe_reply(answer.content, state["messages"], parse_tool_content_json)
             if guarded != answer.content:
                 answer = answer.model_copy(update={"content": guarded})
-        return {"messages": [answer]}
+        return {
+            "messages": [answer],
+            "task_context": task_ctx.model_dump(mode="json"),
+            "routing_decision": routing.to_dict(),
+        }
 
     g_builder = StateGraph(ChatState)
     g_builder.add_node("chat", _chat_node)

@@ -10,6 +10,7 @@ from langchain_core.messages import AIMessage
 from sqlalchemy.orm import Session, joinedload
 
 from app.ai import agent as agent_mod
+from app.ai.task_context import make_terminal_task_patch
 from app.common.exception import BusinessException
 from app.common.response import Response
 from app.database import SessionLocal, get_db
@@ -459,9 +460,7 @@ async def confirm_draft(
             else (reservation.id if reservation is not None else None)
         )
         completed_state_patch = {
-            "active_draft": None,
-            "recommendations": [],
-            "constraints": {},
+            **make_terminal_task_patch(task_type, "completed"),
             "active_task": {
                 "type": task_type,
                 "stage": "completed",
@@ -567,9 +566,7 @@ async def dismiss_draft(
         _close_recovery(db, session.id, msg.id)
         msg.draft_status = "cancelled"
         dismissed_state_patch = {
-            "active_draft": None,
-            "recommendations": [],
-            "constraints": {},
+            **make_terminal_task_patch("idle", "cancelled"),
             "active_task": {"type": "idle", "stage": "dismissed"},
         }
         db.add(

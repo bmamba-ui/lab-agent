@@ -10,6 +10,7 @@ from langchain_core.messages import AIMessage
 from sqlalchemy.orm import Session, joinedload
 
 from app.ai import agent as agent_mod
+from app.ai.task_context import build_task_context_from_state
 from app.common.exception import BusinessException
 from app.database import SessionLocal
 from app.models.ai_session import AiCheckpointOutbox, AiMessage, AiSession
@@ -429,41 +430,40 @@ def _hydrate_pending_draft_from_db(session_id: int, graph_input: dict) -> None:
         )
         if pending_msg is None:
             graph_input["active_draft"] = None
+            graph_input["task_context"] = build_task_context_from_state(graph_input).model_dump(mode="json")
             return
         res_draft = _parse_json_field(pending_msg.reservation_draft_json, None)
         can_draft = _parse_json_field(pending_msg.cancellation_draft_json, None)
         coord_draft = _parse_json_field(pending_msg.coordination_draft_json, None)
         if isinstance(res_draft, dict):
             graph_input["active_draft"] = {"draft_type": "reservation", **res_draft}
-            if planning:
-                return
-            graph_input["active_task"] = {
-                "type": (
-                    "reservation_reschedule"
-                    if isinstance(res_draft.get("reschedule_from"), dict)
-                    else "reservation_booking"
-                ),
-                "stage": "draft_pending",
-                "draft_message_id": pending_msg.id,
-            }
+            if not planning:
+                graph_input["active_task"] = {
+                    "type": (
+                        "reservation_reschedule"
+                        if isinstance(res_draft.get("reschedule_from"), dict)
+                        else "reservation_booking"
+                    ),
+                    "stage": "draft_pending",
+                    "draft_message_id": pending_msg.id,
+                }
         elif isinstance(can_draft, dict):
             graph_input["active_draft"] = {"draft_type": "cancellation", **can_draft}
-            if planning:
-                return
-            graph_input["active_task"] = {
-                "type": "reservation_cancellation",
-                "stage": "draft_pending",
-                "draft_message_id": pending_msg.id,
-            }
+            if not planning:
+                graph_input["active_task"] = {
+                    "type": "reservation_cancellation",
+                    "stage": "draft_pending",
+                    "draft_message_id": pending_msg.id,
+                }
         elif isinstance(coord_draft, dict):
             graph_input["active_draft"] = {"draft_type": "coordination", **coord_draft}
-            if planning:
-                return
-            graph_input["active_task"] = {
-                "type": "resource_coordination",
-                "stage": "draft_pending",
-                "draft_message_id": pending_msg.id,
-            }
+            if not planning:
+                graph_input["active_task"] = {
+                    "type": "resource_coordination",
+                    "stage": "draft_pending",
+                    "draft_message_id": pending_msg.id,
+                }
+        graph_input["task_context"] = build_task_context_from_state(graph_input).model_dump(mode="json")
 
 
 def _load_user_memory_for_chat(user_id: int) -> dict | None:
