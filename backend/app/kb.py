@@ -9,8 +9,6 @@ from pymilvus import MilvusClient, DataType
 from sentence_transformers import SentenceTransformer, CrossEncoder
 from torch.nn import Sigmoid
 
-from app.common.exception import BusinessException
-
 import math
 import re
 from collections import Counter

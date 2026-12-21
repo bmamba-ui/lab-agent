@@ -28,7 +28,7 @@ from app.models.proactive_task import (
     UserNotification,
 )
 from app.models.reservation import Reservation
-from app.services import reservation_lifecycle, reservation_planner
+from app.services import reservation_planner
 from app.services.reservation_lifecycle import (
     STATUS_NAMES,
     _evaluate_resource_issues,

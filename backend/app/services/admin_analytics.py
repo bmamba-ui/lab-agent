@@ -17,7 +17,7 @@ import time
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError as SqlglotParseError
-from sqlalchemy import and_, create_engine, inspect as sa_inspect, or_, text
+from sqlalchemy import create_engine, inspect as sa_inspect, or_, text
 from sqlalchemy.orm import Session, joinedload, sessionmaker
 
 from app.common.exception import BusinessException

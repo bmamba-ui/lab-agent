@@ -1,6 +1,5 @@
 from sqlalchemy.orm import Session
 from app.utils.jwt import decode_access_token
-from fastapi.security import OAuth2PasswordBearer
 from fastapi import Depends, HTTPException, status
 from app.database import get_db
 from app.models.user import User
