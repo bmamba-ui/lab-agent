@@ -64,105 +64,106 @@ async function submit() {
 </script>
 
 <template>
-  <main class="auth-page">
-    <section class="auth-hero">
-      <router-link class="auth-brand" to="/login"
-        ><span class="brand-mark"
-          ><el-icon :size="23"><Grid /></el-icon></span
-        ><span>智研 LabSpace</span></router-link
-      >
-      <div class="auth-hero-content">
-        <div class="eyebrow light">SMART LAB RESERVATION</div>
-        <h1>让每一次探索<br />都从容开始。</h1>
-        <p>实验空间、设备资源与预约安排，一站式掌握。让研究团队把时间留给真正重要的发现。</p>
-        <div class="hero-visual" aria-hidden="true">
-          <div class="visual-card visual-main">
-            <span class="visual-dot"></span><span>实验室资源</span><strong>在线预约</strong
-            ><small>空间随时可查</small>
-          </div>
-          <div class="visual-card visual-float">
-            <el-icon><Calendar /></el-icon><span>预约管理</span><strong>简单高效</strong>
-          </div>
-          <div class="visual-orbit orbit-one"></div>
-          <div class="visual-orbit orbit-two"></div>
+  <main class="auth-centered-page">
+    <div class="auth-centered-shell">
+      <router-link class="auth-top-brand" to="/login">
+        <span class="brand-mark">
+          <el-icon :size="17"><Grid /></el-icon>
+        </span>
+        <span>智研 LabSpace</span>
+      </router-link>
+
+      <section class="auth-card">
+        <div class="auth-card-head">
+          <h1>{{ isRegister ? '创建账号' : '欢迎回来' }}</h1>
+          <p>
+            {{
+              isRegister
+                ? '创建你的实验室账号，开始使用智能预约与调度助手。'
+                : '登录智研 LabSpace，管理你的实验室预约与 AI 助手。'
+            }}
+          </p>
         </div>
-      </div>
-      <div class="auth-hero-footer">专注科研 · 连接空间 · 激发创新</div>
-    </section>
-    <section class="auth-panel">
-      <div class="auth-mobile-brand">
-        <span class="brand-mark"
-          ><el-icon><Grid /></el-icon></span
-        >智研 LabSpace
-      </div>
-      <div class="auth-form-wrap">
-        <span class="form-kicker">欢迎使用智能实验室预约系统</span>
-        <h2>{{ isRegister ? '创建账号' : '登录账号' }}</h2>
-        <p class="form-intro">
-          {{
-            isRegister
-              ? '填写以下信息，即可开始预约实验空间。'
-              : '继续管理你的实验室预约与研究安排。'
-          }}
-        </p>
+
         <form class="auth-form" @submit.prevent="submit">
-          <label v-if="isRegister" class="field-label"
-            >姓名<input
+          <label v-if="isRegister" class="field-label">
+            姓名
+            <input
               v-model="form.name"
               type="text"
               autocomplete="name"
               placeholder="请输入姓名"
               maxlength="30"
-          /></label>
-          <label class="field-label"
-            >账号<input
+            />
+          </label>
+          <label class="field-label">
+            账号
+            <input
               v-model="form.username"
               type="text"
               autocomplete="username"
               :placeholder="isRegister ? '设置登录账号' : '请输入账号'"
               maxlength="50"
-          /></label>
-          <label v-if="isRegister" class="field-label"
-            >邮箱地址<input
+            />
+          </label>
+          <label v-if="isRegister" class="field-label">
+            邮箱地址
+            <input
               v-model="form.email"
               type="email"
               autocomplete="email"
               placeholder="name@example.com"
-          /></label>
-          <label class="field-label"
-            >密码<span class="password-input"
-              ><input
+            />
+          </label>
+          <label class="field-label">
+            密码
+            <span class="password-input">
+              <input
                 v-model="form.password"
                 :type="showPassword ? 'text' : 'password'"
                 :autocomplete="isRegister ? 'new-password' : 'current-password'"
-                :placeholder="isRegister ? '至少 6 位密码' : '请输入密码'" /><button
+                :placeholder="isRegister ? '至少 6 位密码' : '请输入密码'"
+              />
+              <button
                 type="button"
                 @click="showPassword = !showPassword"
                 :aria-label="showPassword ? '隐藏密码' : '显示密码'"
               >
-                <el-icon><View v-if="!showPassword" /><Hide v-else /></el-icon></button></span
-          ></label>
-          <label v-if="isRegister" class="field-label"
-            >确认密码<input
+                <el-icon><View v-if="!showPassword" /><Hide v-else /></el-icon>
+              </button>
+            </span>
+          </label>
+          <label v-if="isRegister" class="field-label">
+            确认密码
+            <input
               v-model="form.confirm"
               type="password"
               autocomplete="new-password"
               placeholder="再次输入密码"
-          /></label>
+            />
+          </label>
           <p v-if="error" class="form-error" role="alert">{{ error }}</p>
           <button class="primary-button auth-submit" type="submit" :disabled="loading">
-            {{ loading ? '请稍候…' : isRegister ? '注册并进入系统' : '登录'
-            }}<el-icon><Right /></el-icon>
+            {{ loading ? '请稍候…' : isRegister ? '注册并进入' : '登录' }}
+            <el-icon><Right /></el-icon>
           </button>
         </form>
+
         <p class="auth-switch">
           {{ isRegister ? '已有账号？' : '还没有账号？' }}
-          <router-link :to="isRegister ? '/login' : '/register'">{{
-            isRegister ? '立即登录' : '免费注册'
-          }}</router-link>
+          <router-link :to="isRegister ? '/login' : '/register'">
+            {{ isRegister ? '立即登录' : '免费注册' }}
+          </router-link>
         </p>
-        <p class="auth-note">预约记录随账号保存，登录后即可查看和管理。</p>
+      </section>
+
+      <div class="auth-footer-meta">
+        <span>智能约束规划</span>
+        <span>·</span>
+        <span>多模态排期理解</span>
+        <span>·</span>
+        <span>主动提醒与审批闭环</span>
       </div>
-    </section>
+    </div>
   </main>
 </template>

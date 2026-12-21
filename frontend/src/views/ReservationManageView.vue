@@ -663,136 +663,150 @@ onMounted(() => {
 
 <style scoped>
 .manage-tabs {
-  display: flex;
-  gap: 10px;
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: #f1eee8;
+  border: 1px solid #e6e1d7;
   margin-bottom: 16px;
 }
 .tab-button {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 18px;
-  border-radius: 12px;
-  border: 1px solid #dce3f0;
-  background: #fff;
-  color: #4f5f7c;
-  font-size: 14px;
-  font-weight: 600;
+  gap: 7px;
+  padding: 7px 14px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #57534e;
+  font-size: 13px;
+  font-weight: 500;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: all 0.14s ease;
 }
 .tab-button:hover {
-  border-color: #8aa5ff;
-  color: #3659d8;
+  color: #1c1917;
 }
 .tab-button.active {
-  background: #4768e5;
-  border-color: #4768e5;
-  color: #fff;
+  background: #ffffff;
+  border-color: #e4dfd6;
+  color: #1c1917;
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(28, 25, 23, 0.05);
 }
 .tab-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 20px;
-  height: 20px;
-  padding: 0 6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
   border-radius: 999px;
-  background: #e95367;
-  color: #fff;
-  font-size: 12px;
-  font-weight: 700;
+  background: #dc2626;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 .reservation-card {
-  padding: 24px;
+  padding: 22px;
 }
 .reservation-filters {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
 }
 .keyword-input {
-  width: 320px;
+  width: 300px;
   max-width: 100%;
 }
 .status-select {
-  width: 150px;
+  width: 140px;
 }
 .result-count,
 .applicant-account,
 .processed-text {
-  color: #8795ae;
-  font-size: 13px;
+  color: #8a8a93;
+  font-size: 12.5px;
 }
 .result-count {
-  margin: 20px 0 12px;
+  margin: 16px 0 10px;
 }
 .applicant-name {
-  color: #243451;
+  color: #111113;
   font-weight: 600;
 }
 .coord-type-tag {
   display: inline-block;
-  padding: 3px 8px;
+  padding: 2px 8px;
   border-radius: 6px;
-  background: #eef3ff;
-  color: #3a5ad9;
+  background: #f3f1ec;
+  border: 1px solid #e7e2d8;
+  color: #2c2925;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
 }
 .coord-detail {
-  color: #4a5a75;
-  font-size: 13px;
+  color: #57534e;
+  font-size: 12.5px;
   margin-top: 2px;
 }
 .coord-desired {
-  color: #3a5ad9;
+  color: #a64d2e;
   font-size: 12px;
   margin-top: 3px;
 }
 .review-status {
   display: inline-block;
-  border-radius: 8px;
-  padding: 4px 10px;
-  font-size: 13px;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
   white-space: nowrap;
+  border: 1px solid transparent;
 }
 .status-0 {
-  color: #a56b19;
-  background: #fff5e5;
+  color: #b45309;
+  background: #fffbeb;
+  border-color: #fef3c7;
 }
 .status-1 {
-  color: #27815a;
-  background: #eaf8f0;
+  color: #067647;
+  background: #ecfdf5;
+  border-color: #d1fae5;
 }
 .status-2 {
-  color: #be4d5b;
-  background: #fff0f2;
+  color: #b91c1c;
+  background: #fef2f2;
+  border-color: #fee2e2;
 }
 .status-3 {
-  color: #78859c;
-  background: #f0f3f8;
+  color: #71717a;
+  background: #f4f4f5;
+  border-color: #e4e4e7;
 }
 .review-actions {
   display: flex;
-  gap: 8px;
+  gap: 6px;
 }
 .review-actions button {
-  min-height: 34px;
-  padding: 6px 12px;
-  font-size: 13px;
+  min-height: 30px;
+  padding: 4px 11px;
+  font-size: 12.5px;
 }
 .reject-button {
-  color: #be4d5b;
+  color: #b91c1c;
 }
 .dialog-summary {
-  background: #f6f8fc;
-  border-radius: 10px;
+  background: #fafafa;
+  border: 1px solid #ececef;
+  border-radius: 9px;
   padding: 12px 14px;
   margin-bottom: 14px;
   font-size: 13px;
-  color: #344462;
+  color: #3f3f46;
   line-height: 1.6;
 }
 .dialog-summary p {
@@ -804,13 +818,16 @@ onMounted(() => {
 .field-label {
   display: block;
   font-size: 13px;
-  font-weight: 600;
-  color: #344462;
-  margin-bottom: 8px;
+  font-weight: 500;
+  color: #27272a;
+  margin-bottom: 6px;
 }
 .danger-confirm {
-  background: #d94c5f;
-  border-color: #d94c5f;
+  background: #b91c1c;
+  border-color: #b91c1c;
+}
+.danger-confirm:hover:not(:disabled) {
+  background: #991b1b;
 }
 .reservation-pagination {
   margin-top: 20px;

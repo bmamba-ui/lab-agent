@@ -7,6 +7,7 @@ import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import {
   ArrowRight,
   Calendar,
+  ChatDotRound,
   Checked,
   Clock,
   Connection,
@@ -39,6 +40,7 @@ app.use(router)
 for (const component of [
   ArrowRight,
   Calendar,
+  ChatDotRound,
   Checked,
   Clock,
   Connection,

@@ -5,6 +5,10 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import MarkdownIt from 'markdown-it'
 import DOMPurify from 'dompurify'
 import streamRequest from '@/utils/streamRequest'
+import { useUser } from '@/utils/user'
+
+const { userInfo } = useUser()
+const isAdminUser = computed(() => userInfo.value?.role === 'admin')
 
 const markdown = new MarkdownIt({
   html: false,
@@ -20,6 +24,55 @@ function renderMarkdown(content) {
 const sessions = ref([])
 const loadingSessions = ref(false)
 const currentSessionId = ref(null)
+const activeSessionTitle = computed(() => {
+  const found = sessions.value.find((s) => s.id === currentSessionId.value)
+  return found?.title || '新对话'
+})
+
+const starterPrompts = computed(() =>
+  isAdminUser.value
+    ? [
+        {
+          title: '实验室利用率分析',
+          prompt: '帮我分析一下过去30天各实验室的利用率，找出利用率最低的三个实验室'
+        },
+        {
+          title: '生成本月运行报告',
+          prompt: '帮我生成本月实验室运行情况分析报告，并给出资源优化建议'
+        },
+        {
+          title: '智能待审队列排查',
+          prompt: '帮我汇总当前所有待审核预约，识别高风险或异常申请'
+        },
+        {
+          title: '临时关闭影响模拟',
+          prompt: '如果明天计算机视觉实验室临时关闭，会影响哪些预约？有没有可替代的实验室？'
+        }
+      ]
+    : [
+        {
+          title: '智能约束规划',
+          prompt: '帮我找明天下午可容纳 25 人的实验室，连续使用 2 小时，优先创新楼'
+        },
+        {
+          title: '整理近期个人日程',
+          prompt: '帮我看看接下来一周有哪些预约，按时间顺序整理一下'
+        },
+        {
+          title: '开启审核结果提醒',
+          prompt: '以后我的预约审核有结果了，就通知我'
+        },
+        {
+          title: '查询 GPU 使用规范',
+          prompt: '预约 RTX4090 等 GPU 设备有哪些时长限制和审批规则？'
+        }
+      ]
+)
+
+function applyStarter(prompt) {
+  if (isBusy()) return
+  inputText.value = prompt
+}
 
 // 聊天消息与输入框
 const inputText = ref('')
@@ -720,84 +773,128 @@ onMounted(() => {
 </script>
 
 <template>
-  <div>
-    <div class="page-heading">
-      <div>
-        <span class="section-kicker">AI ASSISTANT</span>
-        <h1>AI 助手</h1>
-        <p>支持多会话记忆恢复、规章手册检索、资源查询与预约确认。</p>
-      </div>
-
-      <div class="heading-actions">
-        <button type="button" class="secondary-button" :disabled="isBusy()" @click="openProactiveDrawer">
-          监控与提醒{{ unreadNotificationCount > 0 ? ` (${unreadNotificationCount})` : '' }}
-        </button>
-        <button type="button" class="secondary-button" :disabled="isBusy()" @click="openMemoryDrawer">
-          偏好记忆
-        </button>
-        <button type="button" class="primary-button" :disabled="isBusy()" @click="startNewChat">
-          + 新对话
+  <div class="agent-workspace">
+    <!-- 左侧极简会话栏 -->
+    <aside class="agent-rail">
+      <div class="rail-top">
+        <button
+          type="button"
+          class="rail-new-btn"
+          :disabled="isBusy()"
+          @click="startNewChat"
+        >
+          <span class="rail-plus">+</span>
+          <span>新对话</span>
         </button>
       </div>
-    </div>
 
-    <div class="chat-layout">
-      <!-- 左侧历史会话栏 -->
-      <aside class="surface-card session-sidebar">
-        <div class="sidebar-header">
-          <strong>历史对话</strong>
-          <span class="session-count">{{ sessions.length }}</span>
+      <div class="rail-section-head">
+        <span>历史对话</span>
+        <span class="rail-count">{{ sessions.length }}</span>
+      </div>
+
+      <p v-if="loadingSessions && sessions.length === 0" class="rail-empty">加载中…</p>
+      <p v-else-if="sessions.length === 0" class="rail-empty">暂无历史对话</p>
+
+      <ul v-else class="session-list">
+        <li
+          v-for="s in sessions"
+          :key="s.id"
+          class="session-item"
+          :class="{ active: s.id === currentSessionId }"
+          @click="selectSession(s.id)"
+        >
+          <span class="session-title" :title="s.title">{{ s.title }}</span>
+          <span class="session-actions" @click.stop>
+            <button
+              type="button"
+              class="icon-btn"
+              title="重命名"
+              :disabled="isBusy()"
+              @click="renameSession(s)"
+            >
+              改
+            </button>
+            <button
+              type="button"
+              class="icon-btn danger"
+              title="删除"
+              :disabled="isBusy()"
+              @click="removeSession(s)"
+            >
+              删
+            </button>
+          </span>
+        </li>
+      </ul>
+    </aside>
+
+    <!-- 右侧全高对话画布 -->
+    <section
+      class="agent-canvas"
+      :class="{ 'agent-canvas-dragging': draggingFiles }"
+      @dragover.prevent="draggingFiles = true"
+      @dragleave.self="draggingFiles = false"
+      @drop.prevent="handleDropFiles"
+    >
+      <!-- 顶部轻量化工具栏 -->
+      <header class="canvas-topbar">
+        <div class="canvas-title-wrap">
+          <span class="canvas-title" :title="activeSessionTitle">{{ activeSessionTitle }}</span>
+          <span class="canvas-role-chip">{{ isAdminUser ? 'Admin Agent' : 'LabSpace Agent' }}</span>
+        </div>
+        <div class="canvas-actions">
+          <button
+            type="button"
+            class="canvas-tool-btn"
+            :disabled="isBusy()"
+            @click="openProactiveDrawer"
+          >
+            <span>监控与提醒</span>
+            <span v-if="unreadNotificationCount > 0" class="unread-dot">
+              {{ unreadNotificationCount }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="canvas-tool-btn"
+            :disabled="isBusy()"
+            @click="openMemoryDrawer"
+          >
+            偏好记忆
+          </button>
+        </div>
+      </header>
+
+      <!-- 对话滚动流 -->
+      <div ref="chatContainer" class="chat-messages">
+        <div v-if="chatMessages.length === 0" class="welcome-stage">
+          <div class="welcome-emblem">
+            <el-icon :size="20"><ChatDotRound /></el-icon>
+          </div>
+          <h2>有什么实验室或预约任务需要处理？</h2>
+          <p>
+            {{
+              isAdminUser
+                ? '支持利用率分析、周/月报生成、停用影响模拟与受控只读 SQL 统计，所有操作严格只读。'
+                : '支持多日联合规划、安全改期、报错截图与文档解析，以及后台候补与审核提醒。'
+            }}
+          </p>
+          <div class="starter-grid">
+            <button
+              v-for="item in starterPrompts"
+              :key="item.title"
+              type="button"
+              class="starter-card"
+              @click="applyStarter(item.prompt)"
+            >
+              <strong>{{ item.title }}</strong>
+              <span>{{ item.prompt }}</span>
+            </button>
+          </div>
         </div>
 
-        <p v-if="loadingSessions && sessions.length === 0" class="sidebar-empty">加载中...</p>
-        <p v-else-if="sessions.length === 0" class="sidebar-empty">暂无历史对话</p>
-
-        <ul v-else class="session-list">
-          <li
-            v-for="s in sessions"
-            :key="s.id"
-            class="session-item"
-            :class="{ active: s.id === currentSessionId }"
-            @click="selectSession(s.id)"
-          >
-            <span class="session-title" :title="s.title">{{ s.title }}</span>
-            <span class="session-actions" @click.stop>
-              <button
-                type="button"
-                class="icon-btn"
-                title="重命名"
-                :disabled="isBusy()"
-                @click="renameSession(s)"
-              >
-                改
-              </button>
-              <button
-                type="button"
-                class="icon-btn danger"
-                title="删除"
-                :disabled="isBusy()"
-                @click="removeSession(s)"
-              >
-                删
-              </button>
-            </span>
-          </li>
-        </ul>
-      </aside>
-
-      <!-- 右侧主聊天面板 -->
-      <div
-        class="surface-card chat-panel"
-        :class="{ 'chat-panel-dragging': draggingFiles }"
-        @dragover.prevent="draggingFiles = true"
-        @dragleave.self="draggingFiles = false"
-        @drop.prevent="handleDropFiles"
-      >
-        <div ref="chatContainer" class="chat-messages">
-          <p v-if="chatMessages.length === 0" class="empty-message">
-            有什么预约或设备使用问题，发消息问我吧。
-          </p>
-
+        <div v-else class="message-stream">
           <div
             v-for="(message, index) in chatMessages"
             :key="message.id || index"
@@ -805,22 +902,26 @@ onMounted(() => {
             :class="{ 'chat-message-user': message.role === 'user' }"
           >
             <div class="message-content">
-              <p
-                v-if="message.role === 'assistant' && message.progressText"
-                class="message-progress"
-              >
-                {{ message.progressText }}
-              </p>
-              <strong class="message-role">{{ message.role === 'user' ? '我' : 'AI 助手' }}</strong>
+              <div v-if="message.role === 'assistant'" class="assistant-meta">
+                <span class="assistant-avatar">AI</span>
+                <span class="message-role">LabSpace Agent</span>
+                <span v-if="message.progressText" class="message-progress-inline">
+                  · {{ message.progressText }}
+                </span>
+              </div>
+
               <div
                 v-if="message.role === 'assistant'"
-                class="message-bubble markdown-body"
+                class="assistant-prose markdown-body"
                 v-html="renderMarkdown(message.content)"
               ></div>
 
-              <p v-else class="message-bubble">{{ message.content }}</p>
+              <p v-else class="user-pill">{{ message.content }}</p>
 
-              <div v-if="message.role === 'user' && message.attachments?.length" class="message-attachments">
+              <div
+                v-if="message.role === 'user' && message.attachments?.length"
+                class="message-attachments"
+              >
                 <div
                   v-for="att in message.attachments"
                   :key="att.id"
@@ -843,7 +944,11 @@ onMounted(() => {
                   <div class="att-info">
                     <span class="att-name">{{ att.filename }}</span>
                     <small class="att-meta">
-                      {{ att.modality === 'image' ? '图片' : att.extension.toUpperCase().replace('.', '') }}
+                      {{
+                        att.modality === 'image'
+                          ? '图片'
+                          : att.extension.toUpperCase().replace('.', '')
+                      }}
                       ·
                       {{
                         att.parseStatus === 'parsed'
@@ -861,28 +966,42 @@ onMounted(() => {
                 v-if="message.requiresMemoryClearConfirmation && index === chatMessages.length - 1"
                 type="danger"
                 plain
+                size="small"
+                style="margin-top: 10px"
                 :disabled="isBusy() || savingMemory"
                 @click="clearMemoryForm"
               >
-                清空偏好
+                确认清空偏好
               </el-button>
 
-              <div v-if="message.planning?.recovery" class="recovery-summary"
-                   :data-recovery="message.id" role="status">
+              <div
+                v-if="message.planning?.recovery"
+                class="recovery-summary"
+                :data-recovery="message.id"
+                role="status"
+              >
                 <strong>{{ message.planning.recovery.date }} · 原方案未提交</strong>
                 <span v-if="message.recommendations?.length">
                   选择备选只会生成待确认草稿，核对后再提交。
                 </span>
                 <span v-else>没有符合全部条件的备选。请告诉我可以调整哪项要求。</span>
               </div>
+
               <section v-if="message.planning?.availability?.length" class="plan-summary">
                 <strong>{{ message.planning.query.date_mode === 'all' ? '每天都约' : '任选一天' }}</strong>
-                <span v-for="d in message.planning.availability" :key="d.date"
-                      :class="{ unavailable: !d.count }" :title="d.reason">
-                  {{ d.date }} · {{ d.count ? '单日可选 ' + d.count : '无可用时段' }}
+                <span
+                  v-for="d in message.planning.availability"
+                  :key="d.date"
+                  :class="{ unavailable: !d.count }"
+                  :title="d.reason"
+                >
+                  {{ d.date }} · {{ d.count ? '可选 ' + d.count : '无可用' }}
                 </span>
-                <p v-if="!message.recommendations?.length && !message.planning.recovery">{{ message.planning.message }}</p>
+                <p v-if="!message.recommendations?.length && !message.planning.recovery">
+                  {{ message.planning.message }}
+                </p>
               </section>
+
               <!-- 结构化智能推荐卡片 -->
               <div
                 v-if="message.role === 'assistant' && message.recommendations?.length"
@@ -895,16 +1014,18 @@ onMounted(() => {
                 >
                   <div class="rec-header">
                     <span class="rec-rank">
-                      {{ rec.reschedule_from ? `改期备选 ${rec.rank}` : `推荐方案 ${rec.rank}` }}
+                      {{ rec.reschedule_from ? `改期备选 ${rec.rank}` : `方案 ${rec.rank}` }}
                     </span>
                     <span v-if="rec.sessions" class="rec-time">
-                      {{ rec.sessions.length }} 天 · {{ rec.sessions.length * (rec.bundle ? 2 : 1) }} 笔申请
+                      {{ rec.sessions.length }} 天 · {{ rec.sessions.length * (rec.bundle ? 2 : 1) }} 笔
                     </span>
-                    <span v-else class="rec-time">{{ rec.date }} {{ rec.start_time }}–{{ rec.end_time }}</span>
+                    <span v-else class="rec-time">
+                      {{ rec.date }} {{ rec.start_time }}–{{ rec.end_time }}
+                    </span>
                   </div>
-                  <div v-for="slot in (rec.sessions || [rec])" :key="slot.date" class="plan-slot">
+                  <div v-for="slot in rec.sessions || [rec]" :key="slot.date" class="plan-slot">
                     <div v-if="rec.sessions" class="rec-time">
-                      {{ slot.date }}　{{ slot.start_time }}–{{ slot.end_time }}
+                      {{ slot.date }} {{ slot.start_time }}–{{ slot.end_time }}
                     </div>
                     <div class="rec-title">{{ slot.lab_name }}</div>
                     <div class="rec-meta">
@@ -913,17 +1034,19 @@ onMounted(() => {
                       </span>
                       <span v-else class="rec-tag">仅预约实验室</span>
                       <span>{{ slot.location }}</span>
-                      <span>容纳 {{ slot.capacity }} 人</span>
+                      <span>{{ slot.capacity }} 人</span>
                     </div>
                   </div>
                   <div v-if="rec.changes?.length" class="rec-changes">
                     <div v-for="diff in rec.changes" :key="diff.date">
-                      <strong>{{ diff.date }}</strong>　{{ diff.details.join('，') }}
+                      <strong>{{ diff.date }}</strong> {{ diff.details.join('，') }}
                     </div>
-                    <div v-if="rec.kept_dates?.length">保持不变 · {{ rec.kept_dates.join('、') }}</div>
+                    <div v-if="rec.kept_dates?.length">
+                      保持不变 · {{ rec.kept_dates.join('、') }}
+                    </div>
                   </div>
-                  <div v-if="rec.policy_notice" class="rec-reason">{{ rec.policy_notice }}</div>
-                  <div v-if="rec.match_reason" class="rec-reason">✓ {{ rec.match_reason }}</div>
+                  <div v-if="rec.policy_notice" class="rec-policy">{{ rec.policy_notice }}</div>
+                  <div v-if="rec.match_reason" class="rec-reason">{{ rec.match_reason }}</div>
                   <div class="rec-footer">
                     <button
                       type="button"
@@ -931,7 +1054,15 @@ onMounted(() => {
                       :disabled="isBusy() || !message.id || activePlanId !== message.id"
                       @click="selectRecommendationPlan(message.id, rec)"
                     >
-                      {{ activePlanId !== message.id ? '历史方案' : selectingRecommendation ? '正在核验...' : rec.changes ? '选择此备选' : '选择此方案' }}
+                      {{
+                        activePlanId !== message.id
+                          ? '历史方案'
+                          : selectingRecommendation
+                            ? '核验中…'
+                            : rec.changes
+                              ? '选择此备选'
+                              : '选择此方案'
+                      }}
                     </button>
                   </div>
                 </div>
@@ -965,7 +1096,7 @@ onMounted(() => {
                             width: `${Math.min(
                               100,
                               Math.max(
-                                pt.value > 0 ? 4 : 0,
+                                pt.value > 0 ? 3 : 0,
                                 (pt.value /
                                   Math.max(
                                     1,
@@ -986,241 +1117,264 @@ onMounted(() => {
                 </div>
               </div>
 
-              <small
-                v-if="message.role === 'assistant' && message.sources?.length"
-                class="message-sources"
+              <div
+                v-if="message.role === 'assistant' && (message.sources?.length || message.toolSteps?.length)"
+                class="assistant-foot"
               >
-                本次检索资料：{{ message.sources.join('、') }}
-              </small>
-              <details v-if="message.role === 'assistant'" class="tool-trace">
-                <summary>查看查询过程</summary>
-
-                <ol v-if="message.toolSteps?.length">
-                  <li v-for="(step, stepIndex) in message.toolSteps" :key="stepIndex">
-                    {{ step }}
-                  </li>
-                </ol>
-
-                <p v-else>本条回答暂无工具执行记录。</p>
-              </details>
+                <small v-if="message.sources?.length" class="message-sources">
+                  资料来源：{{ message.sources.join(' · ') }}
+                </small>
+                <details v-if="message.toolSteps?.length" class="tool-trace">
+                  <summary>执行轨迹（{{ message.toolSteps.length }} 步）</summary>
+                  <ol>
+                    <li v-for="(step, stepIndex) in message.toolSteps" :key="stepIndex">
+                      {{ step }}
+                    </li>
+                  </ol>
+                </details>
+              </div>
             </div>
           </div>
         </div>
-
-        <div v-if="pendingReservation" class="reservation-preview">
-          <p v-if="retryingOriginal" class="retry-notice">原草稿暂未提交。重试会再次核验并提交下方原方案，选择备选会替换这份草稿。</p>
-          <template v-if="pendingReservation.items?.length">
-            <strong>整组预约确认 · {{ pendingReservation.items.length }} 笔申请</strong>
-            <p>一次提交全部明细，任一项冲突则整组不提交。提交后由管理员逐笔审核。</p>
-            <ol class="draft-items">
-              <li v-for="(row, idx) in pendingReservation.items" :key="idx">
-                {{ row.date }}　{{ row.start_time }}–{{ row.end_time }}　{{ row.lab_name }} ·
-                {{ row.equipment_name || '整间实验室' }}
-              </li>
-            </ol>
-          </template>
-          <template v-else>
-            <strong>{{ pendingReservation.reschedule_from ? '安全改期确认' : '预约资料确认' }}</strong>
-            <p v-if="pendingReservation.reschedule_from" class="retry-notice">
-              原预约 #{{ pendingReservation.reschedule_from.reservation_id }}（{{
-                pendingReservation.reschedule_from.lab_name
-              }}{{
-                pendingReservation.reschedule_from.equipment_name
-                  ? ` · ${pendingReservation.reschedule_from.equipment_name}`
-                  : ''
-              }}，{{ pendingReservation.reschedule_from.date }}
-              {{ pendingReservation.reschedule_from.start_time }}–{{
-                pendingReservation.reschedule_from.end_time
-              }}）{{
-                pendingReservation.reschedule_from.cancel_original !== false
-                  ? '将在新申请校验通过后同步取消，校验失败则原预约不受影响。'
-                  : '将按要求保留，仅新增下方申请。'
-              }}
-            </p>
-            <p>实验室：{{ pendingReservation.lab_name }}</p>
-            <p v-if="pendingReservation.equipment_name">设备：{{ pendingReservation.equipment_name }}</p>
-            <p>日期：{{ pendingReservation.date }}</p>
-            <p>时段：{{ pendingReservation.start_time }} 至 {{ pendingReservation.end_time }}</p>
-          </template>
-          <p v-if="pendingReservation.min_capacity">至少容纳 {{ pendingReservation.min_capacity }} 人</p>
-          <p v-if="pendingReservation.earliest_start || pendingReservation.latest_end">
-            限定时段：{{ pendingReservation.earliest_start || '00:00' }} 至 {{ pendingReservation.latest_end || '23:59' }}
-          </p>
-          <p v-if="pendingReservation.duration_minutes">连续使用 {{ pendingReservation.duration_minutes }} 分钟</p>
-          <p v-if="pendingReservation.policy_notice" role="alert">{{ pendingReservation.policy_notice }}</p>
-          <p>备注：{{ pendingReservation.remark || '无' }}</p>
-
-          <div class="reservation-actions">
-            <button
-              type="button"
-              class="primary-button"
-              :disabled="isBusy()"
-              @click="confirmReservation"
-            >
-              {{
-                submittingReservation
-                  ? '正在提交...'
-                  : retryingOriginal
-                    ? '重试提交原方案'
-                    : pendingReservation.reschedule_from
-                      ? '确认改期并提交'
-                      : pendingReservation.items
-                        ? '确认提交整组'
-                        : '确认提交'
-              }}
-            </button>
-
-            <el-button :disabled="isBusy()" @click="dismissDraft">{{ retryingOriginal ? '放弃原草稿和备选' : '取消' }}</el-button>
-          </div>
-        </div>
-
-        <div v-if="pendingCancellation" class="reservation-preview">
-          <strong>确认取消预约</strong>
-
-          <p>预约编号：{{ pendingCancellation.reservation_id }}</p>
-          <p>实验室：{{ pendingCancellation.lab_name }}</p>
-
-          <p v-if="pendingCancellation.equipment_name">
-            设备：{{ pendingCancellation.equipment_name }}
-          </p>
-
-          <p>日期：{{ pendingCancellation.date }}</p>
-          <p>时段：{{ pendingCancellation.start_time }} 至 {{ pendingCancellation.end_time }}</p>
-          <p>当前状态：{{ pendingCancellation.status_name }}</p>
-
-          <div class="reservation-actions">
-            <button
-              type="button"
-              class="primary-button"
-              :disabled="isBusy()"
-              @click="confirmCancellation"
-            >
-              {{ submittingCancellation ? '正在取消...' : '确认取消预约' }}
-            </button>
-
-            <el-button :disabled="isBusy()" @click="dismissDraft"> 保留预约 </el-button>
-          </div>
-        </div>
-
-        <div v-if="pendingCoordination" class="reservation-preview">
-          <strong>确认提交资源协调申请</strong>
-          <p>申请类型：{{ pendingCoordination.request_type_name || pendingCoordination.request_type }}</p>
-          <p v-if="pendingCoordination.reservation_summary">
-            关联预约：#{{ pendingCoordination.reservation_summary.id }}
-            {{ pendingCoordination.reservation_summary.lab_name
-            }}{{
-              pendingCoordination.reservation_summary.equipment_name
-                ? ` · ${pendingCoordination.reservation_summary.equipment_name}`
-                : ''
-            }}（{{ pendingCoordination.reservation_summary.date }}
-            {{ pendingCoordination.reservation_summary.start_time }}–{{
-              pendingCoordination.reservation_summary.end_time
-            }}）
-          </p>
-          <p>申请原因：{{ pendingCoordination.reason }}</p>
-          <p v-if="pendingCoordination.desired_change">期望协调：{{ pendingCoordination.desired_change }}</p>
-          <p class="retry-notice">提交后将进入管理员待处理队列，不代表已完成换机或审批通过。</p>
-
-          <div class="reservation-actions">
-            <button
-              type="button"
-              class="primary-button"
-              :disabled="isBusy()"
-              @click="confirmCoordination"
-            >
-              {{ submittingCoordination ? '正在提交...' : '确认提交协调申请' }}
-            </button>
-
-            <el-button :disabled="isBusy()" @click="dismissDraft">取消</el-button>
-          </div>
-        </div>
-
-        <div v-if="pendingAttachments.length || uploadingAttachments" class="pending-attachments-bar">
-          <div
-            v-for="att in pendingAttachments"
-            :key="att.id"
-            class="pending-att-chip"
-            :title="att.previewText || att.errorMessage || att.filename"
-          >
-            <img
-              v-if="att.modality === 'image'"
-              :src="resolveAssetUrl(att.url)"
-              :alt="att.filename"
-              class="pending-att-thumb"
-            />
-            <span v-else class="pending-att-badge">
-              {{ att.extension.toUpperCase().replace('.', '') }}
-            </span>
-            <div class="pending-att-text">
-              <span class="pending-att-name">{{ att.filename }}</span>
-              <small>
-                {{ formatFileSize(att.sizeBytes) }} ·
-                {{
-                  att.parseStatus === 'parsed'
-                    ? '已解析'
-                    : att.parseStatus === 'partial'
-                      ? '部分解析'
-                      : '解析失败'
-                }}
-              </small>
-            </div>
-            <button
-              type="button"
-              class="pending-att-remove"
-              title="移除附件"
-              @click="removePendingAttachment(att)"
-            >
-              ×
-            </button>
-          </div>
-          <span v-if="uploadingAttachments" class="pending-att-loading">正在上传并解析附件...</span>
-        </div>
-
-        <form class="chat-input-row" @submit.prevent="sendMessage">
-          <input
-            ref="fileInputRef"
-            type="file"
-            multiple
-            :accept="ATTACHMENT_ACCEPT"
-            style="display: none"
-            @change="handleFileInputChange"
-          />
-          <button
-            type="button"
-            class="secondary-button attach-button"
-            title="上传图片或文档（支持 PDF/DOCX/PPTX/XLSX/MD/TXT/图片，也支持拖拽与 Ctrl+V 粘贴截图）"
-            :disabled="isBusy() || pendingAttachments.length >= 5"
-            @click="triggerFilePicker"
-          >
-            {{ uploadingAttachments ? '解析中...' : '+ 附件' }}
-          </button>
-          <input
-            v-model="inputText"
-            class="chat-input"
-            :placeholder="
-              chatMessages.length === 0
-                ? '可提问、上传 PDF/Word/PPT/Excel/图片，或直接 Ctrl+V 粘贴截图...'
-                : '输入问题，或粘贴截图 / 上传附件...'
-            "
-            aria-label="发送给 AI 助手的消息"
-            :disabled="isBusy()"
-            maxlength="4000"
-            @paste="handlePasteFiles"
-          />
-          <button v-if="sending" type="button" class="stop-button" @click="stopGenerating">
-            停止生成
-          </button>
-          <button
-            v-else
-            type="submit"
-            class="primary-button"
-            :disabled="isBusy() || (!inputText.trim() && pendingAttachments.length === 0)"
-          >
-            发送
-          </button>
-        </form>
       </div>
-    </div>
+
+      <!-- 底部停靠区：待确认卡片 + 悬浮输入栏 -->
+      <div class="composer-dock">
+        <div class="composer-inner">
+          <div v-if="pendingReservation" class="reservation-preview">
+            <p v-if="retryingOriginal" class="retry-notice">
+              原草稿暂未提交。重试会再次核验并提交下方原方案，选择备选会替换这份草稿。
+            </p>
+            <template v-if="pendingReservation.items?.length">
+              <strong>整组预约确认 · {{ pendingReservation.items.length }} 笔申请</strong>
+              <p>一次提交全部明细，任一项冲突则整组不提交。提交后由管理员逐笔审核。</p>
+              <ol class="draft-items">
+                <li v-for="(row, idx) in pendingReservation.items" :key="idx">
+                  {{ row.date }} {{ row.start_time }}–{{ row.end_time }} · {{ row.lab_name }} ·
+                  {{ row.equipment_name || '整间实验室' }}
+                </li>
+              </ol>
+            </template>
+            <template v-else>
+              <strong>{{ pendingReservation.reschedule_from ? '安全改期确认' : '待确认预约草稿' }}</strong>
+              <p v-if="pendingReservation.reschedule_from" class="retry-notice">
+                原预约 #{{ pendingReservation.reschedule_from.reservation_id }}（{{
+                  pendingReservation.reschedule_from.lab_name
+                }}{{
+                  pendingReservation.reschedule_from.equipment_name
+                    ? ` · ${pendingReservation.reschedule_from.equipment_name}`
+                    : ''
+                }}，{{ pendingReservation.reschedule_from.date }}
+                {{ pendingReservation.reschedule_from.start_time }}–{{
+                  pendingReservation.reschedule_from.end_time
+                }}）{{
+                  pendingReservation.reschedule_from.cancel_original !== false
+                    ? '将在新申请校验通过后同步取消，失败则原预约不受影响。'
+                    : '将按要求保留，仅新增下方申请。'
+                }}
+              </p>
+              <div class="draft-kv-grid">
+                <span><b>实验室</b>{{ pendingReservation.lab_name }}</span>
+                <span v-if="pendingReservation.equipment_name">
+                  <b>设备</b>{{ pendingReservation.equipment_name }}
+                </span>
+                <span><b>日期</b>{{ pendingReservation.date }}</span>
+                <span>
+                  <b>时段</b>{{ pendingReservation.start_time }}–{{ pendingReservation.end_time }}
+                </span>
+                <span v-if="pendingReservation.min_capacity">
+                  <b>人数要求</b>≥ {{ pendingReservation.min_capacity }} 人
+                </span>
+                <span><b>备注</b>{{ pendingReservation.remark || '无' }}</span>
+              </div>
+            </template>
+            <p v-if="pendingReservation.policy_notice" class="retry-notice" role="alert">
+              {{ pendingReservation.policy_notice }}
+            </p>
+
+            <div class="reservation-actions">
+              <button
+                type="button"
+                class="primary-button"
+                :disabled="isBusy()"
+                @click="confirmReservation"
+              >
+                {{
+                  submittingReservation
+                    ? '提交中…'
+                    : retryingOriginal
+                      ? '重试提交原方案'
+                      : pendingReservation.reschedule_from
+                        ? '确认改期并提交'
+                        : pendingReservation.items
+                          ? '确认提交整组'
+                          : '确认提交'
+                }}
+              </button>
+              <button type="button" class="secondary-button" :disabled="isBusy()" @click="dismissDraft">
+                {{ retryingOriginal ? '放弃原草稿与备选' : '取消' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="pendingCancellation" class="reservation-preview">
+            <strong>待确认取消预约</strong>
+            <div class="draft-kv-grid">
+              <span><b>预约编号</b>#{{ pendingCancellation.reservation_id }}</span>
+              <span><b>实验室</b>{{ pendingCancellation.lab_name }}</span>
+              <span v-if="pendingCancellation.equipment_name">
+                <b>设备</b>{{ pendingCancellation.equipment_name }}
+              </span>
+              <span><b>日期</b>{{ pendingCancellation.date }}</span>
+              <span>
+                <b>时段</b>{{ pendingCancellation.start_time }}–{{ pendingCancellation.end_time }}
+              </span>
+              <span><b>当前状态</b>{{ pendingCancellation.status_name }}</span>
+            </div>
+            <div class="reservation-actions">
+              <button
+                type="button"
+                class="primary-button"
+                :disabled="isBusy()"
+                @click="confirmCancellation"
+              >
+                {{ submittingCancellation ? '正在取消…' : '确认取消预约' }}
+              </button>
+              <button type="button" class="secondary-button" :disabled="isBusy()" @click="dismissDraft">
+                保留预约
+              </button>
+            </div>
+          </div>
+
+          <div v-if="pendingCoordination" class="reservation-preview">
+            <strong>待确认资源协调申请</strong>
+            <div class="draft-kv-grid">
+              <span>
+                <b>申请类型</b>
+                {{ pendingCoordination.request_type_name || pendingCoordination.request_type }}
+              </span>
+              <span v-if="pendingCoordination.reservation_summary">
+                <b>关联预约</b>#{{ pendingCoordination.reservation_summary.id }}
+                {{ pendingCoordination.reservation_summary.lab_name }}
+                （{{ pendingCoordination.reservation_summary.date }}
+                {{ pendingCoordination.reservation_summary.start_time }}–{{
+                  pendingCoordination.reservation_summary.end_time
+                }}）
+              </span>
+              <span><b>申请原因</b>{{ pendingCoordination.reason }}</span>
+              <span v-if="pendingCoordination.desired_change">
+                <b>期望协调</b>{{ pendingCoordination.desired_change }}
+              </span>
+            </div>
+            <p class="retry-notice">提交后将进入管理员待处理队列，不代表已完成换机或审批通过。</p>
+            <div class="reservation-actions">
+              <button
+                type="button"
+                class="primary-button"
+                :disabled="isBusy()"
+                @click="confirmCoordination"
+              >
+                {{ submittingCoordination ? '提交中…' : '确认提交协调申请' }}
+              </button>
+              <button type="button" class="secondary-button" :disabled="isBusy()" @click="dismissDraft">
+                取消
+              </button>
+            </div>
+          </div>
+
+          <!-- Codex / Antigravity 风格悬浮输入容器 -->
+          <form class="composer-box" @submit.prevent="sendMessage">
+            <div
+              v-if="pendingAttachments.length || uploadingAttachments"
+              class="pending-attachments-bar"
+            >
+              <div
+                v-for="att in pendingAttachments"
+                :key="att.id"
+                class="pending-att-chip"
+                :title="att.previewText || att.errorMessage || att.filename"
+              >
+                <img
+                  v-if="att.modality === 'image'"
+                  :src="resolveAssetUrl(att.url)"
+                  :alt="att.filename"
+                  class="pending-att-thumb"
+                />
+                <span v-else class="pending-att-badge">
+                  {{ att.extension.toUpperCase().replace('.', '') }}
+                </span>
+                <div class="pending-att-text">
+                  <span class="pending-att-name">{{ att.filename }}</span>
+                  <small>
+                    {{ formatFileSize(att.sizeBytes) }} ·
+                    {{
+                      att.parseStatus === 'parsed'
+                        ? '已解析'
+                        : att.parseStatus === 'partial'
+                          ? '部分解析'
+                          : '解析失败'
+                    }}
+                  </small>
+                </div>
+                <button
+                  type="button"
+                  class="pending-att-remove"
+                  title="移除附件"
+                  @click="removePendingAttachment(att)"
+                >
+                  ×
+                </button>
+              </div>
+              <span v-if="uploadingAttachments" class="pending-att-loading">正在解析附件…</span>
+            </div>
+
+            <div class="composer-row">
+              <input
+                ref="fileInputRef"
+                type="file"
+                multiple
+                :accept="ATTACHMENT_ACCEPT"
+                style="display: none"
+                @change="handleFileInputChange"
+              />
+              <button
+                type="button"
+                class="composer-attach-btn"
+                title="上传图片或文档（支持 PDF/DOCX/PPTX/XLSX/MD/TXT/图片，也支持拖拽或 Ctrl+V 粘贴截图）"
+                :disabled="isBusy() || pendingAttachments.length >= 5"
+                @click="triggerFilePicker"
+              >
+                {{ uploadingAttachments ? '…' : '+' }}
+              </button>
+              <input
+                v-model="inputText"
+                class="composer-input"
+                :placeholder="
+                  chatMessages.length === 0
+                    ? '输入需求，拖拽文档或 Ctrl+V 粘贴截图…'
+                    : '继续提问，或粘贴截图 / 上传附件…'
+                "
+                aria-label="发送给 AI 助手的消息"
+                :disabled="isBusy()"
+                maxlength="4000"
+                @paste="handlePasteFiles"
+              />
+              <button v-if="sending" type="button" class="composer-stop-btn" @click="stopGenerating">
+                停止
+              </button>
+              <button
+                v-else
+                type="submit"
+                class="composer-send-btn"
+                :disabled="isBusy() || (!inputText.trim() && pendingAttachments.length === 0)"
+              >
+                发送
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
 
     <el-drawer
       v-model="memoryDrawerVisible"
@@ -1323,21 +1477,20 @@ onMounted(() => {
               全部标记已读
             </el-button>
           </div>
-          <p v-if="!proactiveNotifications.length" class="sidebar-empty">暂无主动提醒</p>
+          <p v-if="!proactiveNotifications.length" class="rail-empty">暂无主动提醒</p>
           <div
             v-for="item in proactiveNotifications"
             :key="item.id"
-            class="reservation-preview"
-            style="margin-bottom: 10px"
+            class="drawer-card"
           >
-            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+            <div class="drawer-card-head">
               <strong>{{ item.title }}</strong>
               <el-tag size="small" :type="item.isRead ? 'info' : 'warning'">
                 {{ item.isRead ? '已读' : '未读' }}
               </el-tag>
             </div>
-            <p style="white-space: pre-line; margin-top: 6px">{{ item.content }}</p>
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 8px">
+            <p class="drawer-card-body">{{ item.content }}</p>
+            <div class="drawer-card-foot">
               <small>{{ item.createTime }}</small>
               <el-button
                 v-if="!item.isRead"
@@ -1353,14 +1506,9 @@ onMounted(() => {
         </el-tab-pane>
 
         <el-tab-pane :label="`后台任务 (${proactiveTasks.length})`" name="tasks">
-          <p v-if="!proactiveTasks.length" class="sidebar-empty">暂无委托的后台任务</p>
-          <div
-            v-for="task in proactiveTasks"
-            :key="task.id"
-            class="reservation-preview"
-            style="margin-bottom: 10px"
-          >
-            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+          <p v-if="!proactiveTasks.length" class="rail-empty">暂无委托的后台任务</p>
+          <div v-for="task in proactiveTasks" :key="task.id" class="drawer-card">
+            <div class="drawer-card-head">
               <strong>#{{ task.id }} {{ task.title }}</strong>
               <el-tag
                 size="small"
@@ -1377,10 +1525,14 @@ onMounted(() => {
                 {{ task.statusName }}
               </el-tag>
             </div>
-            <p>类型：{{ task.taskTypeName }} · 已触发 {{ task.triggerCount }} 次</p>
-            <p v-if="task.expiresAt">有效期至：{{ task.expiresAt }}</p>
-            <p v-if="task.lastError" role="alert">最近异常：{{ task.lastError }}</p>
-            <div class="reservation-actions" style="margin-top: 8px">
+            <p class="drawer-card-meta">
+              类型：{{ task.taskTypeName }} · 已触发 {{ task.triggerCount }} 次
+            </p>
+            <p v-if="task.expiresAt" class="drawer-card-meta">有效期至：{{ task.expiresAt }}</p>
+            <p v-if="task.lastError" class="retry-notice" role="alert">
+              最近异常：{{ task.lastError }}
+            </p>
+            <div class="reservation-actions" style="margin-top: 10px">
               <el-button
                 v-if="task.status === 'active'"
                 size="small"
@@ -1407,7 +1559,9 @@ onMounted(() => {
                 恢复
               </el-button>
               <el-button
-                v-if="task.status === 'active' || task.status === 'paused' || task.status === 'failed'"
+                v-if="
+                  task.status === 'active' || task.status === 'paused' || task.status === 'failed'
+                "
                 size="small"
                 type="danger"
                 plain
@@ -1424,53 +1578,98 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.chat-layout {
+/* ==================== Full-Bleed Codex / Antigravity Workspace ==================== */
+.agent-workspace {
   display: flex;
-  gap: 18px;
-  align-items: stretch;
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  background: #faf9f6;
 }
 
-.session-sidebar {
-  width: 240px;
-  flex-shrink: 0;
-  padding: 18px 14px;
+/* Left Session Rail */
+.agent-rail {
+  width: 248px;
+  flex: none;
   display: flex;
   flex-direction: column;
-  max-height: 600px;
+  background: #f5f3ee;
+  border-right: 1px solid #e9e5dc;
+  padding: 12px 10px;
+  min-height: 0;
 }
 
-.sidebar-header {
+.rail-top {
+  margin-bottom: 14px;
+}
+
+.rail-new-btn {
+  width: 100%;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 9px;
+  border: 1px solid #dfd9ce;
+  background: #ffffff;
+  color: #1c1917;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.04);
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.rail-new-btn:hover:not(:disabled) {
+  background: #faf9f6;
+  border-color: #cbc3b6;
+}
+
+.rail-new-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.rail-plus {
+  font-size: 16px;
+  line-height: 1;
+  font-weight: 400;
+}
+
+.rail-section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 12px;
-  padding: 0 6px;
-  color: #2f3b52;
-  font-size: 14px;
+  padding: 4px 8px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: #8a8a93;
+  text-transform: uppercase;
 }
 
-.session-count {
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: #edf1fb;
-  color: #5d73e8;
-  font-size: 12px;
+.rail-count {
+  font-variant-numeric: tabular-nums;
+  color: #a1a1aa;
 }
 
-.sidebar-empty {
-  margin: 12px 6px;
-  color: #8995ad;
-  font-size: 13px;
+.rail-empty {
+  margin: 12px 8px;
+  color: #a1a1aa;
+  font-size: 12.5px;
 }
 
 .session-list {
   list-style: none;
   margin: 0;
   padding: 0;
+  flex: 1;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
 }
 
 .session-item {
@@ -1478,22 +1677,26 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 10px 10px;
-  border-radius: 10px;
+  padding: 8px 9px;
+  border-radius: 8px;
   cursor: pointer;
-  color: #3f4d67;
+  color: #52525b;
   font-size: 13px;
-  transition: background 0.15s;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
 }
 
 .session-item:hover {
-  background: #f2f5fc;
+  background: #ece8e0;
+  color: #1c1917;
 }
 
 .session-item.active {
-  background: #e8eeff;
-  color: #3e54c8;
+  background: #ffffff;
+  color: #1c1917;
   font-weight: 600;
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.04);
 }
 
 .session-title {
@@ -1506,47 +1709,229 @@ onMounted(() => {
 
 .session-actions {
   display: flex;
-  gap: 4px;
+  gap: 2px;
   flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.session-item:hover .session-actions,
+.session-item.active .session-actions {
+  opacity: 1;
 }
 
 .icon-btn {
   border: none;
   background: transparent;
-  color: #7d8ba4;
-  font-size: 12px;
+  color: #71717a;
+  font-size: 11.5px;
   padding: 2px 5px;
-  border-radius: 6px;
-  cursor: pointer;
+  border-radius: 5px;
 }
 
 .icon-btn:hover {
-  background: #dce3f6;
-  color: #3e54c8;
+  background: #e4e4e7;
+  color: #18181b;
 }
 
 .icon-btn.danger:hover {
-  background: #fde8e8;
-  color: #d94343;
+  background: #fee2e2;
+  color: #b91c1c;
 }
 
-.chat-panel {
+/* Main Agent Canvas */
+.agent-canvas {
   flex: 1;
   min-width: 0;
-  padding: 24px;
-}
-
-.chat-messages {
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 20px;
-  height: 440px;
-  overflow-y: auto;
-  padding: 4px 12px 4px 4px;
+  background: #faf9f6;
+  position: relative;
 }
 
-.empty-message {
-  color: #8995ad;
+.agent-canvas-dragging {
+  outline: 2px dashed #c15f3c;
+  outline-offset: -6px;
+  background: #fbf1ec;
+}
+
+.canvas-topbar {
+  height: 50px;
+  flex: none;
+  padding: 0 24px;
+  border-bottom: 1px solid #ebe7df;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: #faf9f6;
+}
+
+.canvas-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.canvas-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #1c1917;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 380px;
+}
+
+.canvas-role-chip {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #fbf1ec;
+  border: 1px solid #efd5c8;
+  color: #a84e2e;
+  font-size: 11px;
+  font-weight: 600;
+  flex: none;
+}
+
+.canvas-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.canvas-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid #e4e4e7;
+  background: #ffffff;
+  color: #3f3f46;
+  font-size: 12.5px;
+  font-weight: 500;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.canvas-tool-btn:hover:not(:disabled) {
+  background: #f4f4f5;
+  border-color: #d4d4d8;
+  color: #111113;
+}
+
+.unread-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #dc2626;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Scrollable Conversation Stream */
+.chat-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px 24px 16px;
+}
+
+.welcome-stage {
+  max-width: 720px;
+  margin: 56px auto 24px;
+  text-align: center;
+}
+
+.welcome-emblem {
+  width: 46px;
+  height: 46px;
+  margin: 0 auto 16px;
+  border-radius: 13px;
+  background: #fbf1ec;
+  border: 1px solid #efd5c8;
+  color: #c15f3c;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.welcome-stage h2 {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: #111113;
+  margin-bottom: 8px;
+}
+
+.welcome-stage p {
+  font-size: 13.5px;
+  color: #71717a;
+  line-height: 1.65;
+  max-width: 540px;
+  margin: 0 auto 28px;
+}
+
+.starter-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  text-align: left;
+}
+
+.starter-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid #e9e4dc;
+  background: #ffffff;
+  color: #292524;
+  text-align: left;
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.03);
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    box-shadow 0.14s ease;
+}
+
+.starter-card:hover {
+  background: #ffffff;
+  border-color: #d6c8b8;
+  box-shadow: 0 4px 14px rgba(28, 25, 23, 0.06);
+}
+
+.starter-card strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: #18181b;
+}
+
+.starter-card span {
+  font-size: 12px;
+  color: #71717a;
+  line-height: 1.5;
+}
+
+.message-stream {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 26px;
 }
 
 .chat-message {
@@ -1564,91 +1949,70 @@ onMounted(() => {
   flex-direction: column;
   align-items: flex-start;
   min-width: 0;
-  max-width: min(88%, 960px);
+  width: 100%;
 }
 
 .chat-message-user .message-content {
   align-items: flex-end;
-  max-width: 80%;
+  width: auto;
+  max-width: 78%;
+}
+
+.assistant-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.assistant-avatar {
+  width: 23px;
+  height: 23px;
+  border-radius: 7px;
+  background: #fbf1ec;
+  border: 1px solid #efd5c8;
+  color: #b85836;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .message-role {
-  margin-bottom: 7px;
-  color: #7d8ba4;
-  font-size: 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #292524;
 }
 
-.message-bubble {
-  max-width: 100%;
+.message-progress-inline {
+  font-size: 12px;
+  color: #8c857b;
+}
+
+/* User message: Claude-style warm sand pill */
+.user-pill {
   margin: 0;
-  padding: 12px 16px;
-  border: 1px solid #e9edf5;
-  border-radius: 4px 16px 16px 16px;
-  background: #f5f7fb;
-  line-height: 1.8;
+  padding: 10px 16px;
+  border-radius: 16px 16px 4px 16px;
+  background: #efece5;
+  border: 1px solid #e5e0d6;
+  color: #1c1917;
+  font-size: 14px;
+  line-height: 1.65;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-.chat-message-user .message-bubble {
-  border-color: #5d73e8;
-  border-radius: 16px 4px 16px 16px;
-  background: #5d73e8;
-  color: #fff;
-}
-
-.chat-input-row {
-  display: flex;
-  gap: 12px;
-  margin-top: 20px;
-}
-
-.chat-input {
-  flex: 1;
-  min-width: 0;
-  padding: 12px 16px;
-  border: 1px solid #dce3ef;
-  border-radius: 12px;
-  font: inherit;
-}
-
-.stop-button {
-  padding: 0 20px;
-  border: 1px solid #e56b6f;
-  border-radius: 12px;
-  background: #fff5f5;
-  color: #d94343;
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.stop-button:hover {
-  background: #fde8e8;
-}
-
-.message-sources {
-  display: block;
-  margin-top: 8px;
-  color: #8995ad;
-  font-size: 12px;
-  line-height: 1.6;
+/* Assistant prose: clean borderless editorial layout */
+.assistant-prose {
+  width: 100%;
+  padding-left: 30px;
+  color: #27272a;
+  font-size: 14px;
+  line-height: 1.75;
   overflow-wrap: anywhere;
-}
-
-.tool-trace {
-  margin-top: 10px;
-  color: #7d8ba4;
-  font-size: 13px;
-}
-
-.tool-trace summary {
-  cursor: pointer;
-}
-
-.tool-trace ol {
-  padding-left: 20px;
-  line-height: 1.8;
 }
 
 .markdown-body {
@@ -1656,121 +2020,224 @@ onMounted(() => {
   overflow-x: auto;
 }
 
+.markdown-body :deep(h1),
+.markdown-body :deep(h2),
+.markdown-body :deep(h3) {
+  color: #111113;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin: 16px 0 8px;
+  line-height: 1.35;
+}
+
+.markdown-body :deep(h2) {
+  font-size: 17px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid #f0f0f3;
+}
+
+.markdown-body :deep(h3) {
+  font-size: 14.5px;
+}
+
 .markdown-body :deep(p) {
-  margin: 0 0 12px;
+  margin: 0 0 10px;
 }
 
 .markdown-body :deep(p:last-child) {
   margin-bottom: 0;
 }
 
+.markdown-body :deep(ul),
+.markdown-body :deep(ol) {
+  margin: 6px 0 10px;
+  padding-left: 20px;
+}
+
+.markdown-body :deep(li) {
+  margin: 3px 0;
+}
+
 .markdown-body :deep(table) {
   width: 100%;
   margin: 12px 0;
   border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
 .markdown-body :deep(th),
 .markdown-body :deep(td) {
-  padding: 8px 12px;
-  border: 1px solid #dce3ef;
+  padding: 8px 11px;
+  border-bottom: 1px solid #ececef;
   text-align: left;
 }
 
 .markdown-body :deep(th) {
-  background: #edf1fb;
+  background: #fafafa;
+  color: #52525b;
   font-weight: 600;
+  font-size: 12px;
+  border-top: 1px solid #ececef;
+}
+
+.markdown-body :deep(code) {
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: #f4f4f5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  color: #18181b;
 }
 
 .markdown-body :deep(pre) {
-  padding: 12px;
+  padding: 12px 14px;
   overflow-x: auto;
-  background: #edf1f7;
-  border-radius: 8px;
-}
-
-.reservation-preview {
-  margin-top: 16px;
-  padding: 18px;
-  border: 1px solid #dce3f6;
-  border-radius: 14px;
-  background: #f5f7ff;
-}
-
-.reservation-preview strong {
-  display: block;
-  margin-bottom: 12px;
-  color: #5367d8;
-}
-
-.reservation-preview p {
-  margin: 6px 0;
-  line-height: 1.7;
-}
-
-.reservation-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-top: 16px;
-}
-
-.message-progress {
-  margin: 0 0 8px;
-  color: #7d8ba4;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.recovery-summary, .rec-changes {
-  margin-top: 10px;
-  padding: 10px 12px;
+  background: #fafafa;
+  border: 1px solid #ececef;
   border-radius: 9px;
-  background: #fff4e6;
-  color: #874310;
-  font-size: 13px;
-  line-height: 1.65;
+}
+
+.markdown-body :deep(pre code) {
+  padding: 0;
+  background: transparent;
+}
+
+/* Assistant footer: sources + collapsible tool trace */
+.assistant-foot {
+  padding-left: 30px;
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.message-sources {
+  display: block;
+  color: #8a8a93;
+  font-size: 12px;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.recovery-summary strong { display: block; }
-.rec-changes { margin-top: 0; background: #eef3ff; color: #344d94; }
-.retry-notice { color: #874310; font-size: 13px; }
+
+.tool-trace {
+  display: inline-block;
+  color: #71717a;
+  font-size: 12px;
+}
+
+.tool-trace summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #fafafa;
+  border: 1px solid #ececef;
+  color: #52525b;
+  font-size: 11.5px;
+  font-weight: 500;
+  list-style: none;
+}
+
+.tool-trace summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-trace summary:hover {
+  background: #f4f4f5;
+  color: #18181b;
+}
+
+.tool-trace ol {
+  margin: 8px 0 0;
+  padding: 10px 14px 10px 28px;
+  border-radius: 9px;
+  background: #fafafa;
+  border: 1px solid #ececef;
+  line-height: 1.7;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: #52525b;
+}
+
+/* Recovery & Planning badges */
+.recovery-summary,
+.rec-changes {
+  margin-top: 10px;
+  margin-left: 30px;
+  padding: 10px 13px;
+  border-radius: 9px;
+  background: #fffbeb;
+  border: 1px solid #fef3c7;
+  color: #92400e;
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  width: calc(100% - 30px);
+}
+
+.recovery-summary strong {
+  display: block;
+  margin-bottom: 2px;
+}
+
+.rec-changes {
+  margin: 0;
+  width: 100%;
+  background: #f8fafc;
+  border-color: #e2e8f0;
+  color: #334155;
+}
+
+.retry-notice {
+  color: #92400e;
+  font-size: 12.5px;
+  line-height: 1.55;
+  margin: 6px 0;
+}
+
 .plan-summary {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin-top: 12px;
-  color: #374769;
-  font-size: 13px;
+  gap: 6px;
+  margin-top: 10px;
+  padding-left: 30px;
+  color: #3f3f46;
+  font-size: 12px;
 }
+
 .plan-summary span {
-  padding: 5px 10px;
-  background: #e7f6f1;
-  color: #11654e;
+  padding: 3px 8px;
+  background: #ecfdf5;
+  border: 1px solid #d1fae5;
+  color: #067647;
   border-radius: 6px;
-}
-.plan-summary .unavailable {
-  background: #fff0e3;
-  color: #903e12;
-}
-.plan-summary p { flex-basis: 100%; margin: 0; }
-.plan-slot { display: grid; gap: 5px; }
-.plan-slot + .plan-slot { border-top: 1px solid #e5e9f4; padding-top: 10px; }
-.draft-items {
-  padding-left: 24px;
-  margin: 8px 0;
-  max-height: 18vh;
-  overflow-y: auto;
-  line-height: 1.8;
   font-variant-numeric: tabular-nums;
 }
-.reservation-preview:has(.draft-items) { max-height: 47vh; overflow-y: auto; }
+
+.plan-summary .unavailable {
+  background: #fffbeb;
+  border-color: #fef3c7;
+  color: #b45309;
+}
+
+.plan-summary p {
+  flex-basis: 100%;
+  margin: 2px 0 0;
+  color: #71717a;
+}
+
+/* Recommendation Cards */
 .recommendation-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 10px;
   width: 100%;
+  padding-left: 30px;
   margin-top: 12px;
 }
 
@@ -1778,17 +2245,19 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 14px 16px;
-  border: 1px solid #dce3f6;
+  padding: 14px 15px;
+  border: 1px solid #e8e3da;
   border-radius: 12px;
   background: #ffffff;
-  box-shadow: 0 2px 8px rgba(62, 84, 200, 0.05);
-  transition: border-color 0.15s, box-shadow 0.15s;
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.03);
+  transition:
+    border-color 0.14s ease,
+    box-shadow 0.14s ease;
 }
 
 .recommendation-card:hover {
-  border-color: #5d73e8;
-  box-shadow: 0 4px 14px rgba(93, 115, 232, 0.12);
+  border-color: #d6c8b8;
+  box-shadow: 0 4px 14px rgba(28, 25, 23, 0.06);
 }
 
 .rec-header {
@@ -1796,52 +2265,71 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 12px;
+  font-size: 11.5px;
 }
 
 .rec-rank {
   padding: 2px 8px;
-  border-radius: 999px;
-  background: #edf1fb;
-  color: #465cd4;
+  border-radius: 6px;
+  background: #fbf1ec;
+  color: #a84e2e;
   font-weight: 600;
 }
 
 .rec-time {
-  color: #2f3b52;
-  font-weight: 600;
+  color: #52525b;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.plan-slot {
+  display: grid;
+  gap: 4px;
+}
+
+.plan-slot + .plan-slot {
+  border-top: 1px solid #f0f0f3;
+  padding-top: 8px;
 }
 
 .rec-title {
-  color: #1f293d;
-  font-size: 15px;
-  font-weight: 700;
+  color: #111113;
+  font-size: 14.5px;
+  font-weight: 600;
 }
 
 .rec-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  color: #64748b;
+  gap: 6px;
+  color: #71717a;
   font-size: 12px;
 }
 
 .rec-tag {
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: #f1f5f9;
-  color: #475569;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: #f3f1ec;
+  color: #57534e;
+  font-size: 11.5px;
 }
 
 .rec-tag-eq {
-  background: #eef2ff;
-  color: #4338ca;
+  background: #fbf1ec;
+  color: #a64d2e;
   font-weight: 500;
 }
 
+.rec-policy {
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .rec-reason {
-  color: #15803d;
+  color: #067647;
   font-size: 12px;
   line-height: 1.5;
 }
@@ -1849,62 +2337,50 @@ onMounted(() => {
 .rec-footer {
   display: flex;
   justify-content: flex-end;
-  margin-top: 4px;
+  margin-top: auto;
+  padding-top: 4px;
 }
 
 .rec-select-btn {
-  padding: 6px 14px;
-  border: 1px solid #5d73e8;
+  padding: 6px 13px;
+  border: 1px solid #2c2925;
   border-radius: 8px;
-  background: #5d73e8;
-  color: #ffffff;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 0.15s, opacity 0.15s;
+  background: #2c2925;
+  color: #faf9f6;
+  font-size: 12.5px;
+  font-weight: 500;
+  transition:
+    background-color 0.14s ease,
+    opacity 0.14s ease;
 }
 
 .rec-select-btn:hover:not(:disabled) {
-  background: #4a60d6;
+  background: #423d37;
 }
 
 .rec-select-btn:disabled {
-  opacity: 0.55;
+  background: #f4f4f5;
+  border-color: #e4e4e7;
+  color: #a1a1aa;
   cursor: not-allowed;
 }
 
-.heading-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.memory-tip {
-  margin: 0 0 16px;
-  color: #64748b;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.memory-footer {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  width: 100%;
-}
-
+/* Inline Data Visualization Charts */
 .analytics-charts {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  margin-top: 10px;
+  gap: 10px;
+  width: 100%;
+  padding-left: 30px;
+  margin-top: 12px;
 }
 
 .analytics-chart-card {
-  padding: 12px 14px;
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
-  background: #f8fafc;
+  padding: 15px 16px;
+  border: 1px solid #e9e4dc;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.03);
 }
 
 .analytics-chart-header {
@@ -1913,23 +2389,23 @@ onMounted(() => {
   align-items: center;
   margin-bottom: 10px;
   font-size: 13px;
-  color: #1e293b;
+  color: #18181b;
 }
 
 .analytics-chart-unit {
-  font-size: 12px;
-  color: #64748b;
+  font-size: 11.5px;
+  color: #71717a;
 }
 
 .analytics-bar-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
 .analytics-bar-row {
   display: grid;
-  grid-template-columns: 120px 1fr auto;
+  grid-template-columns: 130px 1fr auto;
   align-items: center;
   gap: 10px;
   font-size: 12px;
@@ -1939,50 +2415,234 @@ onMounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #334155;
+  color: #3f3f46;
 }
 
 .analytics-bar-track {
-  height: 10px;
+  height: 8px;
   border-radius: 999px;
-  background: #e2e8f0;
+  background: #f1eee8;
   overflow: hidden;
 }
 
 .analytics-bar-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #5d73e8, #38bdf8);
+  background: linear-gradient(90deg, #c15f3c 0%, #db8a67 100%);
   transition: width 0.25s ease;
 }
 
 .analytics-bar-val {
-  color: #0f172a;
+  color: #18181b;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
 .analytics-bar-detail {
-  color: #64748b;
+  color: #71717a;
   font-weight: 400;
-  margin-left: 4px;
+  margin-left: 3px;
 }
 
-.chat-panel-dragging {
-  outline: 2px dashed #5d73e8;
-  outline-offset: -4px;
+/* Bottom Dock: Confirmation Card + Floating Composer */
+.composer-dock {
+  flex: none;
+  padding: 8px 24px 18px;
+  background: linear-gradient(180deg, rgba(250, 249, 246, 0) 0%, #faf9f6 24%);
 }
 
+.composer-inner {
+  max-width: 820px;
+  margin: 0 auto;
+}
+
+.reservation-preview {
+  margin-bottom: 12px;
+  padding: 14px 16px;
+  border: 1px solid #e6ddd2;
+  border-left: 3px solid #c15f3c;
+  border-radius: 11px;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(28, 25, 23, 0.04);
+}
+
+.reservation-preview:has(.draft-items) {
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.reservation-preview strong {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 13.5px;
+  color: #111113;
+}
+
+.reservation-preview p {
+  margin: 4px 0;
+  font-size: 13px;
+  color: #3f3f46;
+  line-height: 1.6;
+}
+
+.draft-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
+  font-size: 13px;
+  color: #27272a;
+  margin: 4px 0 8px;
+}
+
+.draft-kv-grid span {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.draft-kv-grid b {
+  color: #71717a;
+  font-weight: 500;
+  flex: none;
+}
+
+.draft-items {
+  padding-left: 20px;
+  margin: 6px 0;
+  max-height: 16vh;
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.75;
+  font-variant-numeric: tabular-nums;
+}
+
+.reservation-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+/* Codex / Antigravity Floating Composer */
+.composer-box {
+  border: 1px solid #dfd9ce;
+  border-radius: 16px;
+  background: #ffffff;
+  box-shadow: 0 4px 18px rgba(28, 25, 23, 0.055);
+  padding: 8px 10px;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.composer-box:focus-within {
+  border-color: #c15f3c;
+  box-shadow: 0 4px 22px rgba(193, 95, 60, 0.11);
+}
+
+.composer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.composer-attach-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid #e4e4e7;
+  background: #fafafa;
+  color: #3f3f46;
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.composer-attach-btn:hover:not(:disabled) {
+  background: #f0f0f3;
+  border-color: #d4d4d8;
+  color: #111113;
+}
+
+.composer-attach-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.composer-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  border: 0;
+  background: transparent;
+  outline: none;
+  padding: 0 6px;
+  font-size: 14px;
+  color: #111113;
+}
+
+.composer-input::placeholder {
+  color: #a1a1aa;
+}
+
+.composer-send-btn {
+  height: 34px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 9px;
+  background: #c15f3c;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 500;
+  flex: none;
+  transition:
+    background-color 0.14s ease,
+    opacity 0.14s ease;
+}
+
+.composer-send-btn:hover:not(:disabled) {
+  background: #a84e2e;
+}
+
+.composer-send-btn:disabled {
+  background: #e4e4e7;
+  color: #a1a1aa;
+  cursor: not-allowed;
+}
+
+.composer-stop-btn {
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid #fecaca;
+  border-radius: 9px;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 13px;
+  font-weight: 500;
+  flex: none;
+}
+
+.composer-stop-btn:hover {
+  background: #fee2e2;
+}
+
+/* Pending & Sent Attachments */
 .pending-attachments-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
-  margin-bottom: 8px;
-  border: 1px dashed #cbd5e1;
-  border-radius: 10px;
-  background: #f8fafc;
+  padding: 4px 4px 10px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid #f0f0f3;
 }
 
 .pending-att-chip {
@@ -1990,16 +2650,16 @@ onMounted(() => {
   align-items: center;
   gap: 8px;
   padding: 5px 8px;
-  border: 1px solid #dbe4f0;
+  border: 1px solid #e4e4e7;
   border-radius: 8px;
-  background: #ffffff;
-  max-width: 260px;
+  background: #fafafa;
+  max-width: 240px;
 }
 
 .pending-att-thumb {
-  width: 34px;
-  height: 34px;
-  border-radius: 6px;
+  width: 30px;
+  height: 30px;
+  border-radius: 5px;
   object-fit: cover;
   flex-shrink: 0;
 }
@@ -2008,14 +2668,15 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 34px;
-  height: 34px;
-  padding: 0 6px;
-  border-radius: 6px;
-  background: #eef2ff;
-  color: #4338ca;
-  font-size: 11px;
-  font-weight: 700;
+  min-width: 30px;
+  height: 30px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: #ececef;
+  color: #27272a;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   flex-shrink: 0;
 }
 
@@ -2027,8 +2688,8 @@ onMounted(() => {
 
 .pending-att-name {
   font-size: 12px;
-  font-weight: 600;
-  color: #1e293b;
+  font-weight: 500;
+  color: #18181b;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2036,31 +2697,25 @@ onMounted(() => {
 
 .pending-att-text small {
   font-size: 11px;
-  color: #64748b;
+  color: #71717a;
 }
 
 .pending-att-remove {
   border: none;
   background: transparent;
-  color: #94a3b8;
-  font-size: 16px;
+  color: #a1a1aa;
+  font-size: 15px;
   line-height: 1;
-  cursor: pointer;
-  padding: 2px 4px;
+  padding: 2px 3px;
 }
 
 .pending-att-remove:hover {
-  color: #dc2626;
+  color: #b91c1c;
 }
 
 .pending-att-loading {
   font-size: 12px;
-  color: #4f46e5;
-}
-
-.attach-button {
-  white-space: nowrap;
-  flex-shrink: 0;
+  color: #52525b;
 }
 
 .message-attachments {
@@ -2075,17 +2730,17 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 8px;
-  border: 1px solid #dbe4f0;
-  border-radius: 8px;
+  padding: 6px 9px;
+  border: 1px solid #e4e4e7;
+  border-radius: 9px;
   background: #ffffff;
-  color: #1e293b;
-  max-width: 260px;
+  color: #18181b;
+  max-width: 240px;
 }
 
 .att-thumb {
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
   border-radius: 6px;
   object-fit: cover;
   display: block;
@@ -2099,7 +2754,7 @@ onMounted(() => {
 
 .att-name {
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2107,6 +2762,82 @@ onMounted(() => {
 
 .att-meta {
   font-size: 11px;
-  color: #64748b;
+  color: #71717a;
+}
+
+/* Drawers */
+.memory-tip {
+  margin: 0 0 14px;
+  color: #71717a;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.memory-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+}
+
+.drawer-card {
+  padding: 13px 14px;
+  border: 1px solid #e4e4e7;
+  border-radius: 10px;
+  background: #fafafa;
+  margin-bottom: 10px;
+}
+
+.drawer-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: #18181b;
+}
+
+.drawer-card-body {
+  white-space: pre-line;
+  margin-top: 6px;
+  font-size: 12.5px;
+  color: #3f3f46;
+  line-height: 1.6;
+}
+
+.drawer-card-meta {
+  margin-top: 5px;
+  font-size: 12px;
+  color: #71717a;
+}
+
+.drawer-card-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 8px;
+  color: #a1a1aa;
+  font-size: 11.5px;
+}
+
+@media (max-width: 900px) {
+  .agent-rail {
+    display: none;
+  }
+  .starter-grid,
+  .draft-kv-grid {
+    grid-template-columns: 1fr;
+  }
+  .assistant-prose,
+  .assistant-foot,
+  .recommendation-grid,
+  .analytics-charts,
+  .plan-summary {
+    padding-left: 0;
+  }
+  .recovery-summary {
+    margin-left: 0;
+    width: 100%;
+  }
 }
 </style>
