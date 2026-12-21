@@ -1076,7 +1076,9 @@ def admin_business_analytics(
                     include_alternatives=True,
                 )
             if focus == "scheduling_advice":
-                return generate_scheduling_advice(db, days=days)
+                return generate_scheduling_advice(
+                    db, days=days, date_from=date_from, date_to=date_to
+                )
             if focus == "report":
                 return generate_operations_report(
                     db,
@@ -1097,8 +1099,9 @@ def admin_readonly_sql_query(
     purpose: str = "",
 ) -> dict:
     """管理员专用受控只读 SQL 统计工具，用于回答标准分析工具未覆盖的长尾自然语言统计查询。
-    仅允许单条 SELECT / WITH 只读查询，表白名单：lab, equipments, reservations, coordination_requests, agent_watch_tasks, users。
-    禁止写操作、禁止查询 password 字段、禁止对 users 表使用 SELECT *，结果最多返回 50 行。
+    仅允许单条 SELECT / WITH 只读查询，优先使用脱敏分析视图 v_analytics_users、v_analytics_reservations，
+    允许白名单表：lab, equipments, reservations, coordination_requests, agent_watch_tasks, users, v_analytics_users, v_analytics_reservations。
+    禁止写操作、禁止跨库/系统 Schema 访问、禁止查询 password 等敏感字段与耗时探针函数，结果最多返回 50 行并全量审计留痕。
     reservations.status: 0待审核, 1已通过, 2已拒绝, 3已取消；lab.status: 0关闭, 1开放；equipments.status: 0维修, 1正常。
     """
     with SessionLocal() as db:
@@ -1106,6 +1109,9 @@ def admin_readonly_sql_query(
         if err_msg:
             return {"error": err_msg}
         try:
-            return execute_admin_readonly_sql(db, sql, purpose=purpose)
+            operator_id = runtime.state.get("user_id") if runtime and runtime.state else None
+            return execute_admin_readonly_sql(
+                db, sql, purpose=purpose, operator_user_id=operator_id
+            )
         except BusinessException as err:
             return {"error": err.message}

@@ -10,12 +10,19 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
+import logging
 import re
+import time
 
-from sqlalchemy import and_, or_, text
-from sqlalchemy.orm import Session, joinedload
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import ParseError as SqlglotParseError
+from sqlalchemy import and_, create_engine, inspect as sa_inspect, or_, text
+from sqlalchemy.orm import Session, joinedload, sessionmaker
 
 from app.common.exception import BusinessException
+from app.config import settings
+from app.models.admin_audit import AdminSqlAuditLog
 from app.models.equipment import Equipment
 from app.models.lab import Lab
 from app.models.reservation import CoordinationRequest, Reservation
@@ -31,6 +38,8 @@ from app.services.reservation_lifecycle import (
 )
 from app.utils.time_utils import now_china
 
+logger = logging.getLogger("uvicorn.error")
+
 ALLOWED_SQL_TABLES = {
     "lab",
     "equipments",
@@ -38,6 +47,41 @@ ALLOWED_SQL_TABLES = {
     "coordination_requests",
     "agent_watch_tasks",
     "users",
+    "v_analytics_users",
+    "v_analytics_reservations",
+}
+
+SENSITIVE_SQL_COLUMNS = {
+    "password",
+    "password_hash",
+    "passwd",
+    "secret",
+    "jwt_secret",
+    "api_key",
+    "token",
+}
+
+FORBIDDEN_SQL_FUNCTIONS = {
+    "SLEEP",
+    "PG_SLEEP",
+    "BENCHMARK",
+    "LOAD_FILE",
+    "LOAD_EXTENSION",
+    "GET_LOCK",
+    "RELEASE_LOCK",
+    "IS_FREE_LOCK",
+    "EXTRACTVALUE",
+    "UPDATEXML",
+    "USER",
+    "CURRENT_USER",
+    "SYSTEM_USER",
+    "SESSION_USER",
+    "VERSION",
+    "DATABASE",
+    "SCHEMA",
+    "SQLITE_VERSION",
+    "RANDOMBLOB",
+    "ZEROBLOB",
 }
 
 _FORBIDDEN_SQL_KEYWORDS = re.compile(
@@ -49,7 +93,26 @@ _FORBIDDEN_SQL_KEYWORDS = re.compile(
     re.I,
 )
 
-_SENSITIVE_COLUMNS = re.compile(r"\b(password)\b", re.I)
+_SENSITIVE_COLUMNS = re.compile(r"\b(password|password_hash|passwd|secret|api_key)\b", re.I)
+
+_readonly_engine_cache: tuple[str, object] | None = None
+
+
+def _get_readonly_analytics_engine():
+    """若配置了独立的 ANALYTICS_READONLY_DATABASE_URL，则按 URL 缓存独立只读连接池。"""
+    global _readonly_engine_cache
+    url = (settings.ANALYTICS_READONLY_DATABASE_URL or "").strip()
+    if not url:
+        return None
+    if _readonly_engine_cache is not None and _readonly_engine_cache[0] == url:
+        return _readonly_engine_cache[1]
+    connect_args: dict = {}
+    if url.startswith("mysql"):
+        timeout_sec = max(1, int(round(settings.ANALYTICS_SQL_TIMEOUT_SECONDS or 3.0)))
+        connect_args["read_timeout"] = timeout_sec
+    eng = create_engine(url, pool_pre_ping=True, connect_args=connect_args)
+    _readonly_engine_cache = (url, eng)
+    return eng
 
 
 def _date_window(
@@ -840,16 +903,35 @@ def simulate_maintenance_or_closure_impact(
     }
 
 
-def generate_scheduling_advice(db: Session, *, days: int = 30) -> dict:
-    """结合利用率、高峰时段、维修设备和异常情况输出可落地的资源调度建议。"""
-    lab_stat = analyze_lab_utilization(db, days=days)
-    eq_stat = analyze_equipment_utilization(db, days=days)
-    peak_stat = analyze_peak_hours(db, days=days)
-    anom_stat = detect_reservation_anomalies(db, days=days)
-    review_stat = analyze_pending_review_queue(db, limit=10)
-    pending_coords = (
-        db.query(CoordinationRequest).filter(CoordinationRequest.status == 0).count()
-    )
+def generate_scheduling_advice(
+    db: Session,
+    *,
+    days: int = 30,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    lab_stat: dict | None = None,
+    eq_stat: dict | None = None,
+    peak_stat: dict | None = None,
+    anom_stat: dict | None = None,
+    review_stat: dict | None = None,
+    pending_coords: int | None = None,
+) -> dict:
+    """结合利用率、高峰时段、维修设备和异常情况输出可落地的资源调度建议。
+
+    支持显式 date_from/date_to 时间窗，并可复用报告/综合接口已计算好的统计结果，确保数据完全一致且避免重复查库。
+    """
+    d_from, d_to, span = _date_window(days, date_from, date_to)
+    window_desc = f"{d_from} 至 {d_to}" if (date_from or date_to) else f"近 {span} 天"
+
+    lab_stat = lab_stat or analyze_lab_utilization(db, days=span, date_from=d_from, date_to=d_to)
+    eq_stat = eq_stat or analyze_equipment_utilization(db, days=span, date_from=d_from, date_to=d_to)
+    peak_stat = peak_stat or analyze_peak_hours(db, days=span, date_from=d_from, date_to=d_to)
+    anom_stat = anom_stat or detect_reservation_anomalies(db, days=span, date_from=d_from, date_to=d_to)
+    review_stat = review_stat or analyze_pending_review_queue(db, limit=10)
+    if pending_coords is None:
+        pending_coords = (
+            db.query(CoordinationRequest).filter(CoordinationRequest.status == 0).count()
+        )
 
     advice: list[dict] = []
     low_labs = [l for l in lab_stat["lowest_utilized"] if l["utilization_rate"] < 15.0]
@@ -859,7 +941,7 @@ def generate_scheduling_advice(db: Session, *, days: int = 30) -> dict:
             {
                 "category": "闲置资源盘活",
                 "priority": "medium",
-                "suggestion": f"近 {days} 天利用率偏低的开放实验室包括 {names}，建议合并开放时段、开放给跨院系预约或调整设备配置以提升使用率。",
+                "suggestion": f"{window_desc}利用率偏低的开放实验室包括 {names}，建议合并开放时段、开放给跨院系预约或调整设备配置以提升使用率。",
             }
         )
     hot_labs = [l for l in lab_stat["highest_utilized"] if l["utilization_rate"] >= 60.0]
@@ -869,7 +951,7 @@ def generate_scheduling_advice(db: Session, *, days: int = 30) -> dict:
             {
                 "category": "热门资源扩容",
                 "priority": "high",
-                "suggestion": f"热门实验室 {names} 利用率较高，建议延长晚间/周末开放时间或引导分流至同位置低负载实验室。",
+                "suggestion": f"{window_desc}热门实验室 {names} 利用率较高，建议延长晚间/周末开放时间或引导分流至同位置低负载实验室。",
             }
         )
     if peak_stat["peak_hours"]:
@@ -878,7 +960,7 @@ def generate_scheduling_advice(db: Session, *, days: int = 30) -> dict:
             {
                 "category": "高峰错峰引导",
                 "priority": "medium",
-                "suggestion": f"预约高峰集中在 {top_h}，建议在高峰时段对热门 GPU/仪器设置更严格的连续时长审核，并鼓励错峰预约上午/晚间时段。",
+                "suggestion": f"{window_desc}预约高峰集中在 {top_h}，建议在高峰时段对热门 GPU/仪器设置更严格的连续时长审核，并鼓励错峰预约上午/晚间时段。",
             }
         )
     if eq_stat["maintenance_count"] > 0:
@@ -897,7 +979,7 @@ def generate_scheduling_advice(db: Session, *, days: int = 30) -> dict:
             {
                 "category": "取消行为治理",
                 "priority": "medium",
-                "suggestion": f"近 {days} 天检测到 {anom_stat['summary']['high_cancel_user_count']} 名高频预约后取消用户，建议设置提前取消提醒或引入取消频次预警规则。",
+                "suggestion": f"{window_desc}检测到 {anom_stat['summary']['high_cancel_user_count']} 名高频预约后取消用户，建议设置提前取消提醒或引入取消频次预警规则。",
             }
         )
     if review_stat["high_risk_count"] > 0 or pending_coords > 0:
@@ -913,13 +995,14 @@ def generate_scheduling_advice(db: Session, *, days: int = 30) -> dict:
             {
                 "category": "运行平稳",
                 "priority": "low",
-                "suggestion": f"近 {days} 天实验室与设备负载整体均衡，无明显拥堵或异常积压，保持当前调度策略即可。",
+                "suggestion": f"{window_desc}实验室与设备负载整体均衡，无明显拥堵或异常积压，保持当前调度策略即可。",
             }
         )
 
     return {
         "focus": "scheduling_advice",
-        "window_days": days,
+        "window_days": span,
+        "range": {"date_from": d_from, "date_to": d_to, "days": span},
         "advice": advice,
         "charts": lab_stat["charts"][:1],
     }
@@ -952,14 +1035,26 @@ def generate_operations_report(
     cancelled = by_status.get(3, 0)
     reviewed = approved + rejected
 
-    lab_stat = analyze_lab_utilization(db, date_from=d_from, date_to=d_to)
-    eq_stat = analyze_equipment_utilization(db, date_from=d_from, date_to=d_to)
-    peak_stat = analyze_peak_hours(db, date_from=d_from, date_to=d_to)
-    anom_stat = detect_reservation_anomalies(db, date_from=d_from, date_to=d_to)
+    lab_stat = analyze_lab_utilization(db, days=span, date_from=d_from, date_to=d_to)
+    eq_stat = analyze_equipment_utilization(db, days=span, date_from=d_from, date_to=d_to)
+    peak_stat = analyze_peak_hours(db, days=span, date_from=d_from, date_to=d_to)
+    anom_stat = detect_reservation_anomalies(db, days=span, date_from=d_from, date_to=d_to)
     review_stat = analyze_pending_review_queue(db, limit=10)
-    advice_stat = generate_scheduling_advice(db, days=span)
     pending_coords = (
         db.query(CoordinationRequest).filter(CoordinationRequest.status == 0).count()
+    )
+    # 共享同一时间窗与同一份统计快照，确保报告数字、图表与调度建议 100% 一致
+    advice_stat = generate_scheduling_advice(
+        db,
+        days=span,
+        date_from=d_from,
+        date_to=d_to,
+        lab_stat=lab_stat,
+        eq_stat=eq_stat,
+        peak_stat=peak_stat,
+        anom_stat=anom_stat,
+        review_stat=review_stat,
+        pending_coords=pending_coords,
     )
 
     overview = {
@@ -1029,8 +1124,46 @@ def generate_operations_report(
     }
 
 
+_FORBIDDEN_AST_TYPES = tuple(
+    t
+    for t in (
+        getattr(exp, "Insert", None),
+        getattr(exp, "Update", None),
+        getattr(exp, "Delete", None),
+        getattr(exp, "Drop", None),
+        getattr(exp, "Alter", None),
+        getattr(exp, "Create", None),
+        getattr(exp, "Merge", None),
+        getattr(exp, "Command", None),
+        getattr(exp, "Pragma", None),
+        getattr(exp, "Set", None),
+        getattr(exp, "Grant", None),
+        getattr(exp, "Revoke", None),
+        getattr(exp, "Transaction", None),
+        getattr(exp, "Commit", None),
+        getattr(exp, "Rollback", None),
+        getattr(exp, "Into", None),
+        getattr(exp, "Lock", None),
+        getattr(exp, "LoadData", None),
+        getattr(exp, "Attach", None),
+        getattr(exp, "Detach", None),
+        getattr(exp, "Describe", None),
+        getattr(exp, "Show", None),
+        getattr(exp, "Use", None),
+        getattr(exp, "Explain", None),
+    )
+    if t is not None
+)
+
+
 def _validate_readonly_sql(sql: str, *, max_rows: int = 50) -> str:
-    """严格校验管理员只读 SQL：仅允许单条 SELECT、白名单业务表、禁止敏感列与写操作。"""
+    """基于 sqlglot AST 语义解析的管理员只读 SQL 强校验：
+    1. 严格单条 SELECT / UNION 查询，拒绝注释、多语句与任意 DML/DDL/管理命令节点；
+    2. 遍历整棵 AST（含 CTE、子查询、JOIN、UNION）校验所有引用表在白名单内，禁止跨库/系统 schema 限定；
+    3. 拦截敏感字段（password 等）与危险/探针/耗时函数（SLEEP/BENCHMARK/LOAD_FILE/VERSION 等）；
+    4. 引用 users 表时禁止非 COUNT(*) 的 SELECT * / u.*；
+    5. 在 AST 层强制注入或钳制 LIMIT <= safe_max。
+    """
     cleaned = (sql or "").strip()
     if cleaned.endswith(";"):
         cleaned = cleaned[:-1].strip()
@@ -1040,51 +1173,228 @@ def _validate_readonly_sql(sql: str, *, max_rows: int = 50) -> str:
         raise BusinessException(code=400, message="仅允许执行单条只读 SELECT 查询，禁止多语句")
     if "--" in cleaned or "/*" in cleaned or "*/" in cleaned:
         raise BusinessException(code=400, message="只读 SQL 查询不允许包含注释符")
-    if not re.match(r"^(SELECT|WITH)\b", cleaned, re.I):
+
+    try:
+        parsed_list = [node for node in sqlglot.parse(cleaned, read="mysql") if node is not None]
+    except SqlglotParseError as exc:
+        raise BusinessException(code=400, message=f"SQL 语法解析失败，已拒绝执行：{exc}")
+
+    if len(parsed_list) != 1:
+        raise BusinessException(code=400, message="仅允许执行单条只读 SELECT 查询，禁止多语句")
+
+    ast = parsed_list[0]
+    if not isinstance(ast, (exp.Select, exp.Union)):
         raise BusinessException(code=400, message="仅允许执行只读 SELECT / WITH 查询")
+
+    # 收集 CTE 名称，避免将合法 CTE 别名误判为未授权物理表
+    cte_names: set[str] = set()
+    for cte in ast.find_all(exp.CTE):
+        alias_name = (cte.alias_or_name or "").strip().lower()
+        if alias_name:
+            cte_names.add(alias_name)
+
+    # 遍历整棵 AST 节点进行结构化语义审查
+    referenced_tables: set[str] = set()
+    for node in ast.walk():
+        if _FORBIDDEN_AST_TYPES and isinstance(node, _FORBIDDEN_AST_TYPES):
+            raise BusinessException(code=400, message="检测到非只读或受限 SQL 语法节点，已拒绝执行")
+
+        if isinstance(node, exp.Table):
+            if (node.db or "").strip() or (node.catalog or "").strip():
+                raise BusinessException(
+                    code=403,
+                    message="只读统计查询禁止指定数据库/系统 Schema 前缀（如 information_schema / mysql）",
+                )
+            tbl = (node.name or "").strip().lower()
+            if not tbl:
+                continue
+            if tbl in cte_names:
+                continue
+            if tbl not in ALLOWED_SQL_TABLES:
+                raise BusinessException(
+                    code=403,
+                    message=f"表「{tbl}」不在管理员只读分析白名单内（允许：{', '.join(sorted(ALLOWED_SQL_TABLES))}）",
+                )
+            referenced_tables.add(tbl)
+
+        elif isinstance(node, exp.Column):
+            col_name = (node.name or "").strip().lower()
+            if col_name in SENSITIVE_SQL_COLUMNS:
+                raise BusinessException(code=400, message="禁止查询用户密码等敏感字段")
+
+        elif isinstance(node, exp.Identifier):
+            ident = (node.name or "").strip().lower()
+            if ident in SENSITIVE_SQL_COLUMNS:
+                raise BusinessException(code=400, message="禁止查询用户密码等敏感字段")
+
+        elif isinstance(node, exp.Anonymous):
+            fn = (node.name or "").strip().upper()
+            if fn in FORBIDDEN_SQL_FUNCTIONS:
+                raise BusinessException(code=400, message=f"只读统计查询禁止调用受限函数：{fn}")
+
+        elif isinstance(node, exp.Func):
+            fn = (node.sql_name() or "").strip().upper()
+            if fn in FORBIDDEN_SQL_FUNCTIONS:
+                raise BusinessException(code=400, message=f"只读统计查询禁止调用受限函数：{fn}")
+
+    if not referenced_tables:
+        raise BusinessException(code=400, message="SQL 查询必须指定允许访问的业务表或分析视图")
+
+    # 若引用了原始 users 表，则禁止任何非 COUNT(*) 的通配符展开（SELECT * / u.*）
+    if "users" in referenced_tables:
+        for star in ast.find_all(exp.Star):
+            if not isinstance(star.parent, exp.Count):
+                raise BusinessException(
+                    code=400,
+                    message="查询 users 表时请显式指定非敏感列（或改查脱敏视图 v_analytics_users），禁止 SELECT *",
+                )
+
+    # 双保险：兜底检查正则关键字，防止方言特有写法漏网
     if _FORBIDDEN_SQL_KEYWORDS.search(cleaned):
         raise BusinessException(code=400, message="检测到非只读或受限 SQL 关键字，已拒绝执行")
-    if _SENSITIVE_COLUMNS.search(cleaned):
-        raise BusinessException(code=400, message="禁止查询用户密码等敏感字段")
-
-    # 校验所有 FROM / JOIN 引用的表都在白名单内
-    cte_names = {
-        m.group(1).lower()
-        for m in re.finditer(r"(?:WITH|,)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(", cleaned, re.I)
-    }
-    referenced = [
-        m.group(1).strip('`"[]').lower()
-        for m in re.finditer(
-            r"\b(?:FROM|JOIN)\s+([`\"\[\]a-zA-Z0-9_\.]+)", cleaned, re.I
-        )
-    ]
-    if not referenced:
-        raise BusinessException(code=400, message="SQL 查询必须指定允许访问的业务表")
-    for raw_tbl in referenced:
-        if raw_tbl.startswith("("):
-            continue
-        tbl = raw_tbl.split(".")[-1]
-        if tbl in cte_names:
-            continue
-        if tbl not in ALLOWED_SQL_TABLES:
-            raise BusinessException(
-                code=403,
-                message=f"表「{tbl}」不在管理员只读分析白名单内（允许：{', '.join(sorted(ALLOWED_SQL_TABLES))}）",
-            )
-        if tbl == "users" and re.search(r"SELECT\s+(?:DISTINCT\s+)?(?:[a-zA-Z0-9_]+\.)?\*", cleaned, re.I):
-            raise BusinessException(
-                code=400,
-                message="查询 users 表时请显式指定非敏感列（如 id, username, name, role），禁止 SELECT *",
-            )
 
     safe_max = max(1, min(int(max_rows), 50))
-    limit_match = re.search(r"\bLIMIT\s+(\d+)\b", cleaned, re.I)
-    if limit_match:
-        if int(limit_match.group(1)) > safe_max:
-            cleaned = re.sub(r"\bLIMIT\s+\d+\b", f"LIMIT {safe_max}", cleaned, flags=re.I)
-    else:
-        cleaned = f"{cleaned} LIMIT {safe_max}"
-    return cleaned
+    existing_limit = ast.args.get("limit")
+    need_rewrite_limit = True
+    if existing_limit is not None and isinstance(existing_limit.expression, exp.Literal):
+        try:
+            if existing_limit.expression.is_int and 1 <= int(existing_limit.expression.this) <= safe_max:
+                need_rewrite_limit = False
+        except (TypeError, ValueError):
+            need_rewrite_limit = True
+
+    if need_rewrite_limit:
+        ast = ast.limit(safe_max)
+
+    return ast.sql()
+
+
+def _record_sql_audit(
+    bind,
+    *,
+    user_id: int | None,
+    purpose: str,
+    raw_sql: str,
+    normalized_sql: str | None,
+    status: str,
+    row_count: int = 0,
+    duration_ms: float = 0.0,
+    datasource: str = "app_session_ro",
+    error_message: str | None = None,
+) -> None:
+    """在独立会话中持久化管理端 SQL 审计记录（即使查询被拦截或报错也会留痕）。"""
+    if bind is None:
+        return
+    try:
+        if not sa_inspect(bind).has_table("admin_sql_audit_logs"):
+            return
+        AuditSession = sessionmaker(bind=bind, autocommit=False, autoflush=False)
+        with AuditSession() as audit_db:
+            audit_db.add(
+                AdminSqlAuditLog(
+                    user_id=user_id,
+                    purpose=(purpose or "").strip()[:200],
+                    raw_sql=raw_sql or "",
+                    normalized_sql=normalized_sql,
+                    status=status,
+                    row_count=int(row_count),
+                    duration_ms=round(float(duration_ms), 2),
+                    datasource=datasource,
+                    error_message=(error_message or "")[:500] or None,
+                )
+            )
+            audit_db.commit()
+    except Exception:
+        logger.exception("写入管理端 SQL 审计日志失败（已忽略，不影响主流程）")
+
+
+def list_sql_audit_logs(
+    db: Session,
+    *,
+    status: str | None = None,
+    user_id: int | None = None,
+    limit: int = 50,
+) -> dict:
+    """查询管理端受控 SQL 审计日志（仅限管理员访问）。"""
+    q = db.query(AdminSqlAuditLog)
+    if status:
+        q = q.filter(AdminSqlAuditLog.status == status.strip())
+    if user_id is not None:
+        q = q.filter(AdminSqlAuditLog.user_id == int(user_id))
+    total = q.count()
+    rows = (
+        q.order_by(AdminSqlAuditLog.id.desc())
+        .limit(max(1, min(int(limit), 100)))
+        .all()
+    )
+    return {
+        "total": total,
+        "list": [
+            {
+                "id": r.id,
+                "userId": r.user_id,
+                "purpose": r.purpose,
+                "rawSql": r.raw_sql,
+                "normalizedSql": r.normalized_sql,
+                "status": r.status,
+                "rowCount": r.row_count,
+                "durationMs": r.duration_ms,
+                "datasource": r.datasource,
+                "errorMessage": r.error_message,
+                "createTime": r.create_time.isoformat(timespec="seconds") if r.create_time else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+def _execute_sql_with_timeout(
+    db: Session, safe_sql: str, *, safe_max: int, timeout_seconds: float
+) -> tuple[list[str], list, str]:
+    """在只读保护与超时约束下执行已通过 AST 校验的 SQL，并在服务端强制限制返回行数。"""
+    ro_engine = _get_readonly_analytics_engine()
+    if ro_engine is not None:
+        datasource = "readonly_pool"
+        with ro_engine.connect() as conn:
+            result = conn.execute(text(safe_sql))
+            columns = list(result.keys())
+            raw_rows = result.fetchmany(safe_max)
+            return columns, raw_rows, datasource
+
+    datasource = "app_session_ro"
+    dialect = db.bind.dialect.name if db.bind is not None else ""
+    if dialect == "sqlite":
+        # SQLite：在连接层安装进度回调实现硬超时保护，避免大笛卡尔积拖死服务
+        raw_conn = db.connection().connection
+        dbapi_conn = getattr(raw_conn, "driver_connection", raw_conn)
+        deadline = time.monotonic() + max(0.2, float(timeout_seconds))
+
+        def _timeout_guard():
+            return 1 if time.monotonic() > deadline else 0
+
+        if hasattr(dbapi_conn, "set_progress_handler"):
+            dbapi_conn.set_progress_handler(_timeout_guard, 1000)
+        try:
+            result = db.execute(text(safe_sql))
+            columns = list(result.keys())
+            raw_rows = result.fetchmany(safe_max)
+            return columns, raw_rows, datasource
+        finally:
+            if hasattr(dbapi_conn, "set_progress_handler"):
+                dbapi_conn.set_progress_handler(None, 0)
+
+    if dialect == "mysql":
+        ms = max(500, int(round(float(timeout_seconds) * 1000)))
+        sql_to_run = re.sub(r"^\s*SELECT\b", f"SELECT /*+ MAX_EXECUTION_TIME({ms}) */", safe_sql, count=1, flags=re.I)
+        result = db.execute(text(sql_to_run))
+        columns = list(result.keys())
+        raw_rows = result.fetchmany(safe_max)
+        return columns, raw_rows, datasource
+
+    result = db.execute(text(safe_sql))
+    columns = list(result.keys())
+    raw_rows = result.fetchmany(safe_max)
+    return columns, raw_rows, datasource
 
 
 def execute_admin_readonly_sql(
@@ -1093,21 +1403,57 @@ def execute_admin_readonly_sql(
     *,
     purpose: str = "",
     max_rows: int = 50,
+    operator_user_id: int | None = None,
 ) -> dict:
-    """执行受控只读 SQL 统计查询，返回脱敏结果集及自动生成的图表规格（如适用）。"""
-    safe_sql = _validate_readonly_sql(sql, max_rows=max_rows)
+    """执行受控只读 SQL 统计查询：AST 校验 + 只读超时执行 + 脱敏行数截断 + 全量审计留痕。"""
+    t0 = time.monotonic()
+    safe_max = max(1, min(int(max_rows), 50))
+    timeout_sec = max(0.5, float(settings.ANALYTICS_SQL_TIMEOUT_SECONDS or 3.0))
+    datasource = "readonly_pool" if (settings.ANALYTICS_READONLY_DATABASE_URL or "").strip() else "app_session_ro"
+    audit_bind = db.get_bind()
+
     try:
-        result = db.execute(text(safe_sql))
-        columns = list(result.keys())
-        raw_rows = result.fetchmany(max_rows)
+        safe_sql = _validate_readonly_sql(sql, max_rows=safe_max)
+    except BusinessException as err:
+        _record_sql_audit(
+            audit_bind,
+            user_id=operator_user_id,
+            purpose=purpose,
+            raw_sql=sql,
+            normalized_sql=None,
+            status="blocked",
+            row_count=0,
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+            datasource=datasource,
+            error_message=err.message,
+        )
+        raise
+
+    try:
+        columns, raw_rows, datasource = _execute_sql_with_timeout(
+            db, safe_sql, safe_max=safe_max, timeout_seconds=timeout_sec
+        )
     except Exception as exc:
-        raise BusinessException(code=400, message=f"只读 SQL 执行失败：{exc}")
+        err_msg = f"只读 SQL 执行失败：{exc}"
+        _record_sql_audit(
+            audit_bind,
+            user_id=operator_user_id,
+            purpose=purpose,
+            raw_sql=sql,
+            normalized_sql=safe_sql,
+            status="error",
+            row_count=0,
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+            datasource=datasource,
+            error_message=err_msg,
+        )
+        raise BusinessException(code=400, message=err_msg)
 
     rows: list[dict] = []
     for row in raw_rows:
         item = {}
         for col, val in zip(columns, row):
-            if col.lower() == "password":
+            if col.lower() in SENSITIVE_SQL_COLUMNS:
                 continue
             if isinstance(val, (datetime, date)):
                 item[col] = val.isoformat()
@@ -1115,10 +1461,11 @@ def execute_admin_readonly_sql(
                 item[col] = val
         rows.append(item)
 
+    safe_columns = [c for c in columns if c.lower() not in SENSITIVE_SQL_COLUMNS]
     charts: list[dict] = []
     # 若结果恰好为两列（标签 + 数值）且 2~15 行，自动生成可视化柱状图规格
-    if len(columns) == 2 and 2 <= len(rows) <= 15:
-        c0, c1 = columns[0], columns[1]
+    if len(safe_columns) == 2 and 2 <= len(rows) <= 15:
+        c0, c1 = safe_columns[0], safe_columns[1]
         if all(isinstance(r.get(c1), (int, float)) for r in rows):
             charts.append(
                 {
@@ -1132,11 +1479,26 @@ def execute_admin_readonly_sql(
                 }
             )
 
+    duration_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    _record_sql_audit(
+        audit_bind,
+        user_id=operator_user_id,
+        purpose=purpose,
+        raw_sql=sql,
+        normalized_sql=safe_sql,
+        status="success",
+        row_count=len(rows),
+        duration_ms=duration_ms,
+        datasource=datasource,
+    )
+
     return {
         "purpose": purpose,
         "sql": safe_sql,
-        "columns": [c for c in columns if c.lower() != "password"],
+        "columns": safe_columns,
         "row_count": len(rows),
+        "duration_ms": duration_ms,
+        "datasource": datasource,
         "rows": rows,
         "charts": charts,
     }

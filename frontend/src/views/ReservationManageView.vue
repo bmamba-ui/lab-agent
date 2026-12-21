@@ -1,8 +1,12 @@
 <script setup>
 import { onMounted, reactive, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import request from '@/utils/request'
 
+// 顶部标签页：reservations（预约审核） | coordinations（资源协调申请）
+const activeTab = ref('reservations')
+
+// ---------- 预约审核状态 ----------
 const reservations = ref([])
 const page = ref(1)
 const pageSize = ref(10)
@@ -13,6 +17,42 @@ const reviewingId = ref(null)
 const filters = reactive({ keywords: '', status: 0 })
 const statusText = { 0: '待审核', 1: '已通过', 2: '已拒绝', 3: '已取消' }
 let latestRequest = 0
+
+// 预约审核意见弹窗
+const reviewDialog = reactive({
+  visible: false,
+  reservation: null,
+  status: 1,
+  remark: '',
+  submitting: false
+})
+
+// ---------- 资源协调申请状态 ----------
+const coordinations = ref([])
+const coordPage = ref(1)
+const coordPageSize = ref(10)
+const coordTotal = ref(0)
+const pendingCoordCount = ref(0)
+const coordLoading = ref(false)
+const handlingCoordId = ref(null)
+const coordFilters = reactive({ keywords: '', status: 0 })
+const coordStatusText = { 0: '待处理', 1: '已同意', 2: '已拒绝', 3: '已撤回' }
+const coordTypeText = {
+  equipment_swap: '故障换机',
+  time_coordination: '时段协调',
+  special_permission: '特殊权限',
+  other: '其他协调'
+}
+let latestCoordRequest = 0
+
+// 协调申请处理弹窗
+const coordDialog = reactive({
+  visible: false,
+  item: null,
+  status: 1,
+  adminReply: '',
+  submitting: false
+})
 
 async function loadReservations() {
   const requestId = ++latestRequest
@@ -26,7 +66,6 @@ async function loadReservations() {
 
   try {
     const result = await request.get('/api/reservation/list', { params })
-    // 快速切换筛选或页码时，只使用最后一次请求的结果。
     if (requestId !== latestRequest) return
 
     total.value = result.data.total
@@ -57,38 +96,137 @@ function resetFilters() {
   handleSearch()
 }
 
-async function reviewReservation(reservation, status) {
+function openReviewDialog(reservation, status) {
   if (reviewingId.value !== null || reservation.status !== 0) return
+  reviewDialog.reservation = reservation
+  reviewDialog.status = status
+  reviewDialog.remark = ''
+  reviewDialog.visible = true
+}
+
+async function submitReview() {
+  const reservation = reviewDialog.reservation
+  if (!reservation || reviewDialog.submitting) return
+  reviewDialog.submitting = true
   reviewingId.value = reservation.id
-  const action = status === 1 ? '通过' : '拒绝'
-
   try {
-    await ElMessageBox.confirm(
-      `确定${action}${reservation.user_name || reservation.username}在 ${reservation.date} ` +
-        `${reservation.start_time}～${reservation.end_time} 对“${reservation.lab_name}”` +
-        `${reservation.equipment_name ? `内设备“${reservation.equipment_name}”` : ''}的预约吗？`,
-      `${action}预约`,
-      {
-        confirmButtonText: `确认${action}`,
-        cancelButtonText: '取消',
-        type: 'warning'
-      }
-    )
+    const payload = { status: reviewDialog.status }
+    const cleanRemark = reviewDialog.remark.trim()
+    if (cleanRemark) payload.review_remark = cleanRemark
 
-    const result = await request.put(`/api/reservation/${reservation.id}/review`, { status })
+    const result = await request.put(`/api/reservation/${reservation.id}/review`, payload)
     ElMessage.success(result.message)
+    reviewDialog.visible = false
     await loadReservations()
   } catch (error) {
-    if (error === 'cancel' || error === 'close') return
     ElMessage.error(error.message || '审核失败')
   } finally {
+    reviewDialog.submitting = false
     reviewingId.value = null
   }
 }
 
-// 页码、每页条数变化时重新查询；同步变化会合并为一次查询。
+async function loadPendingCoordCount() {
+  try {
+    const res = await request.get('/api/reservation/coordination/list', {
+      params: { status: 0, page: 1, page_size: 1 }
+    })
+    pendingCoordCount.value = res.data.total || 0
+  } catch {
+    // 徽标计数失败不影响主页面
+  }
+}
+
+async function loadCoordinations() {
+  const requestId = ++latestCoordRequest
+  coordLoading.value = true
+  const params = {
+    page: coordPage.value,
+    page_size: coordPageSize.value,
+    keywords: coordFilters.keywords.trim()
+  }
+  if (coordFilters.status !== '') params.status = coordFilters.status
+
+  try {
+    const result = await request.get('/api/reservation/coordination/list', { params })
+    if (requestId !== latestCoordRequest) return
+
+    coordTotal.value = result.data.total
+    if (coordFilters.status === 0 && !coordFilters.keywords.trim()) {
+      pendingCoordCount.value = result.data.total || 0
+    }
+    const lastPage = Math.max(1, Math.ceil(coordTotal.value / coordPageSize.value))
+    if (coordPage.value > lastPage) {
+      coordPage.value = lastPage
+      return
+    }
+    coordinations.value = result.data.list
+  } catch (error) {
+    if (requestId === latestCoordRequest) ElMessage.error(error.message)
+  } finally {
+    if (requestId === latestCoordRequest) coordLoading.value = false
+  }
+}
+
+async function handleCoordSearch() {
+  if (coordPage.value !== 1) {
+    coordPage.value = 1
+  } else {
+    await loadCoordinations()
+  }
+}
+
+function resetCoordFilters() {
+  coordFilters.keywords = ''
+  coordFilters.status = 0
+  handleCoordSearch()
+}
+
+function openCoordDialog(item, status) {
+  if (handlingCoordId.value !== null || item.status !== 0) return
+  coordDialog.item = item
+  coordDialog.status = status
+  coordDialog.adminReply = ''
+  coordDialog.visible = true
+}
+
+async function submitCoordHandle() {
+  const item = coordDialog.item
+  if (!item || coordDialog.submitting) return
+  coordDialog.submitting = true
+  handlingCoordId.value = item.id
+  try {
+    const payload = { status: coordDialog.status }
+    const cleanReply = coordDialog.adminReply.trim()
+    if (cleanReply) payload.admin_reply = cleanReply
+
+    const result = await request.put(`/api/reservation/coordination/${item.id}/handle`, payload)
+    ElMessage.success(result.message)
+    coordDialog.visible = false
+    await Promise.all([loadCoordinations(), loadPendingCoordCount()])
+  } catch (error) {
+    ElMessage.error(error.message || '处理协调申请失败')
+  } finally {
+    coordDialog.submitting = false
+    handlingCoordId.value = null
+  }
+}
+
+function switchTab(tab) {
+  activeTab.value = tab
+  if (tab === 'coordinations') {
+    loadCoordinations()
+  } else {
+    loadReservations()
+  }
+}
+
 watch([page, pageSize], loadReservations)
-onMounted(loadReservations)
+watch([coordPage, coordPageSize], loadCoordinations)
+onMounted(() => {
+  loadReservations()
+  loadPendingCoordCount()
+})
 </script>
 
 <template>
@@ -96,12 +234,33 @@ onMounted(loadReservations)
     <div class="page-heading">
       <div>
         <span class="section-kicker">RESERVATION MANAGEMENT</span>
-        <h1>预约管理</h1>
-        <p>查看用户提交的实验室与设备预约，处理待审核申请。</p>
+        <h1>预约与协调管理</h1>
+        <p>审核实验室与设备预约、填写审核意见，并处理学生提交的资源协调与特殊权限申请。</p>
       </div>
     </div>
 
-    <div class="surface-card reservation-card">
+    <div class="manage-tabs">
+      <button
+        type="button"
+        class="tab-button"
+        :class="{ active: activeTab === 'reservations' }"
+        @click="switchTab('reservations')"
+      >
+        预约审核
+      </button>
+      <button
+        type="button"
+        class="tab-button"
+        :class="{ active: activeTab === 'coordinations' }"
+        @click="switchTab('coordinations')"
+      >
+        资源协调申请
+        <span v-if="pendingCoordCount > 0" class="tab-badge">{{ pendingCoordCount }}</span>
+      </button>
+    </div>
+
+    <!-- Tab 1: 预约审核 -->
+    <div v-show="activeTab === 'reservations'" class="surface-card reservation-card">
       <div class="reservation-filters">
         <el-input
           v-model="filters.keywords"
@@ -155,30 +314,33 @@ onMounted(loadReservations)
         row-key="id"
         empty-text="暂无符合条件的预约"
       >
-        <el-table-column prop="id" label="编号" width="80" />
-        <el-table-column label="预约人" min-width="150">
+        <el-table-column prop="id" label="编号" width="76" />
+        <el-table-column label="预约人" min-width="140">
           <template #default="{ row }">
             <div class="applicant-name">{{ row.user_name || row.username }}</div>
             <div class="applicant-account">{{ row.username }}</div>
           </template>
         </el-table-column>
-        <el-table-column prop="lab_name" label="实验室" min-width="160" show-overflow-tooltip />
-        <el-table-column label="设备" min-width="160" show-overflow-tooltip>
+        <el-table-column prop="lab_name" label="实验室" min-width="150" show-overflow-tooltip />
+        <el-table-column label="设备" min-width="140" show-overflow-tooltip>
           <template #default="{ row }">{{ row.equipment_name || '仅预约实验室' }}</template>
         </el-table-column>
-        <el-table-column prop="date" label="预约日期" width="125" />
-        <el-table-column label="预约时段" width="145">
+        <el-table-column prop="date" label="预约日期" width="120" />
+        <el-table-column label="预约时段" width="136">
           <template #default="{ row }">{{ row.start_time }}～{{ row.end_time }}</template>
         </el-table-column>
-        <el-table-column label="状态" width="105">
+        <el-table-column label="状态" width="96">
           <template #default="{ row }">
             <span class="review-status" :class="`status-${row.status}`">
               {{ statusText[row.status] }}
             </span>
           </template>
         </el-table-column>
-        <el-table-column prop="remark" label="预约备注" min-width="180" show-overflow-tooltip />
-        <el-table-column label="审核操作" width="170" fixed="right">
+        <el-table-column prop="remark" label="预约备注" min-width="150" show-overflow-tooltip />
+        <el-table-column label="审核意见" min-width="150" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.review_remark || '—' }}</template>
+        </el-table-column>
+        <el-table-column label="审核操作" width="164" fixed="right">
           <template #default="{ row }">
             <span v-if="reviewingId === row.id" class="processed-text">正在处理…</span>
             <div v-else-if="row.status === 0" class="review-actions">
@@ -186,7 +348,7 @@ onMounted(loadReservations)
                 type="button"
                 class="primary-button"
                 :disabled="reviewingId !== null"
-                @click="reviewReservation(row, 1)"
+                @click="openReviewDialog(row, 1)"
               >
                 通过
               </button>
@@ -194,12 +356,12 @@ onMounted(loadReservations)
                 type="button"
                 class="secondary-button reject-button"
                 :disabled="reviewingId !== null"
-                @click="reviewReservation(row, 2)"
+                @click="openReviewDialog(row, 2)"
               >
                 拒绝
               </button>
             </div>
-            <span v-else class="processed-text">无需审核</span>
+            <span v-else class="processed-text">已处理</span>
           </template>
         </el-table-column>
       </el-table>
@@ -217,10 +379,330 @@ onMounted(loadReservations)
         />
       </div>
     </div>
+
+    <!-- Tab 2: 资源协调申请 -->
+    <div v-show="activeTab === 'coordinations'" class="surface-card reservation-card">
+      <div class="reservation-filters">
+        <el-input
+          v-model="coordFilters.keywords"
+          class="keyword-input"
+          placeholder="搜索申请人、协调标题或原因"
+          maxlength="100"
+          clearable
+          :disabled="handlingCoordId !== null"
+          @keyup.enter="handleCoordSearch"
+          @clear="handleCoordSearch"
+        />
+        <el-select
+          v-model="coordFilters.status"
+          class="status-select"
+          placeholder="全部状态"
+          aria-label="协调申请状态"
+          :disabled="handlingCoordId !== null"
+          @change="handleCoordSearch"
+        >
+          <el-option label="全部状态" value="" />
+          <el-option
+            v-for="(label, value) in coordStatusText"
+            :key="value"
+            :label="label"
+            :value="Number(value)"
+          />
+        </el-select>
+        <button
+          type="button"
+          class="primary-button"
+          :disabled="handlingCoordId !== null"
+          @click="handleCoordSearch"
+        >
+          搜索
+        </button>
+        <button
+          type="button"
+          class="secondary-button"
+          :disabled="handlingCoordId !== null"
+          @click="resetCoordFilters"
+        >
+          重置
+        </button>
+      </div>
+
+      <p class="result-count">共 {{ coordTotal }} 条符合条件的资源协调申请</p>
+
+      <el-table
+        v-loading="coordLoading"
+        :data="coordinations"
+        row-key="id"
+        empty-text="暂无符合条件的资源协调申请"
+      >
+        <el-table-column prop="id" label="编号" width="76" />
+        <el-table-column label="申请人" min-width="135">
+          <template #default="{ row }">
+            <div class="applicant-name">{{ row.user_name || row.username }}</div>
+            <div class="applicant-account">{{ row.username }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="申请类型" width="110">
+          <template #default="{ row }">
+            <span class="coord-type-tag">
+              {{ row.request_type_name || coordTypeText[row.request_type] || row.request_type }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="申请内容" min-width="240">
+          <template #default="{ row }">
+            <div class="applicant-name">{{ row.title }}</div>
+            <div class="coord-detail">{{ row.reason }}</div>
+            <div v-if="row.desired_change" class="coord-desired">
+              期望方案：{{ row.desired_change }}
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="关联预约" min-width="180">
+          <template #default="{ row }">
+            <div v-if="row.reservation_summary">
+              <div class="applicant-name">
+                #{{ row.reservation_summary.id }} {{ row.reservation_summary.lab_name }}
+              </div>
+              <div class="applicant-account">
+                {{ row.reservation_summary.date }} {{ row.reservation_summary.start_time }}～{{
+                  row.reservation_summary.end_time
+                }}
+              </div>
+            </div>
+            <span v-else class="processed-text">无关联预约</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="96">
+          <template #default="{ row }">
+            <span class="review-status" :class="`status-${row.status}`">
+              {{ row.status_name || coordStatusText[row.status] }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="管理员回复" min-width="160" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.admin_reply || '—' }}</template>
+        </el-table-column>
+        <el-table-column label="处理操作" width="164" fixed="right">
+          <template #default="{ row }">
+            <span v-if="handlingCoordId === row.id" class="processed-text">正在处理…</span>
+            <div v-else-if="row.status === 0" class="review-actions">
+              <button
+                type="button"
+                class="primary-button"
+                :disabled="handlingCoordId !== null"
+                @click="openCoordDialog(row, 1)"
+              >
+                同意
+              </button>
+              <button
+                type="button"
+                class="secondary-button reject-button"
+                :disabled="handlingCoordId !== null"
+                @click="openCoordDialog(row, 2)"
+              >
+                拒绝
+              </button>
+            </div>
+            <span v-else class="processed-text">已处理</span>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div class="reservation-pagination">
+        <el-pagination
+          v-model:current-page="coordPage"
+          v-model:page-size="coordPageSize"
+          :page-sizes="[5, 10, 20, 50]"
+          :total="coordTotal"
+          :disabled="handlingCoordId !== null"
+          layout="total, sizes, prev, pager, next"
+          background
+          @size-change="coordPage = 1"
+        />
+      </div>
+    </div>
+
+    <!-- 预约审核弹窗（支持填写审核意见 review_remark） -->
+    <el-dialog
+      v-model="reviewDialog.visible"
+      :title="reviewDialog.status === 1 ? '通过预约审核' : '拒绝预约审核'"
+      width="480px"
+      :close-on-click-modal="false"
+    >
+      <div v-if="reviewDialog.reservation" class="dialog-summary">
+        <p>
+          <strong>申请人：</strong>
+          {{ reviewDialog.reservation.user_name || reviewDialog.reservation.username }}
+        </p>
+        <p>
+          <strong>资源：</strong>
+          {{ reviewDialog.reservation.lab_name }}
+          {{
+            reviewDialog.reservation.equipment_name
+              ? ` · ${reviewDialog.reservation.equipment_name}`
+              : '（仅预约实验室）'
+          }}
+        </p>
+        <p>
+          <strong>时段：</strong>
+          {{ reviewDialog.reservation.date }} {{ reviewDialog.reservation.start_time }}～{{
+            reviewDialog.reservation.end_time
+          }}
+        </p>
+      </div>
+      <div class="dialog-field">
+        <label class="field-label">
+          审核意见（{{ reviewDialog.status === 2 ? '建议填写拒绝原因' : '可选' }}）
+        </label>
+        <el-input
+          v-model="reviewDialog.remark"
+          type="textarea"
+          :rows="3"
+          maxlength="500"
+          show-word-limit
+          :placeholder="
+            reviewDialog.status === 1
+              ? '例如：同意使用，请按时到场并遵守安全规范'
+              : '例如：该时段临时安排设备维护，请改期或调整实验室'
+          "
+        />
+      </div>
+      <template #footer>
+        <button
+          type="button"
+          class="secondary-button"
+          :disabled="reviewDialog.submitting"
+          @click="reviewDialog.visible = false"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="primary-button"
+          :class="{ 'danger-confirm': reviewDialog.status === 2 }"
+          :disabled="reviewDialog.submitting"
+          @click="submitReview"
+        >
+          {{
+            reviewDialog.submitting
+              ? '提交中…'
+              : reviewDialog.status === 1
+                ? '确认通过'
+                : '确认拒绝'
+          }}
+        </button>
+      </template>
+    </el-dialog>
+
+    <!-- 协调申请处理弹窗（填写 admin_reply 并通过 Outbox 通知用户） -->
+    <el-dialog
+      v-model="coordDialog.visible"
+      :title="coordDialog.status === 1 ? '同意资源协调申请' : '拒绝资源协调申请'"
+      width="500px"
+      :close-on-click-modal="false"
+    >
+      <div v-if="coordDialog.item" class="dialog-summary">
+        <p>
+          <strong>申请人：</strong>
+          {{ coordDialog.item.user_name || coordDialog.item.username }}
+        </p>
+        <p>
+          <strong>类型与标题：</strong>
+          [{{ coordDialog.item.request_type_name || coordTypeText[coordDialog.item.request_type] }}]
+          {{ coordDialog.item.title }}
+        </p>
+        <p><strong>申请说明：</strong>{{ coordDialog.item.reason }}</p>
+        <p v-if="coordDialog.item.desired_change">
+          <strong>期望方案：</strong>{{ coordDialog.item.desired_change }}
+        </p>
+      </div>
+      <div class="dialog-field">
+        <label class="field-label">管理员处理意见（将自动发送站内通知给申请人）</label>
+        <el-input
+          v-model="coordDialog.adminReply"
+          type="textarea"
+          :rows="3"
+          maxlength="500"
+          show-word-limit
+          :placeholder="
+            coordDialog.status === 1
+              ? '例如：已为您协调至同类备用设备，请于预约前联系值班老师领取'
+              : '例如：当前暂无可调配备用设备，建议改期至下周二下午'
+          "
+        />
+      </div>
+      <template #footer>
+        <button
+          type="button"
+          class="secondary-button"
+          :disabled="coordDialog.submitting"
+          @click="coordDialog.visible = false"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="primary-button"
+          :class="{ 'danger-confirm': coordDialog.status === 2 }"
+          :disabled="coordDialog.submitting"
+          @click="submitCoordHandle"
+        >
+          {{
+            coordDialog.submitting
+              ? '提交中…'
+              : coordDialog.status === 1
+                ? '确认同意'
+                : '确认拒绝'
+          }}
+        </button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <style scoped>
+.manage-tabs {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.tab-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border-radius: 12px;
+  border: 1px solid #dce3f0;
+  background: #fff;
+  color: #4f5f7c;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.tab-button:hover {
+  border-color: #8aa5ff;
+  color: #3659d8;
+}
+.tab-button.active {
+  background: #4768e5;
+  border-color: #4768e5;
+  color: #fff;
+}
+.tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #e95367;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+}
 .reservation-card {
   padding: 24px;
 }
@@ -249,6 +731,25 @@ onMounted(loadReservations)
 .applicant-name {
   color: #243451;
   font-weight: 600;
+}
+.coord-type-tag {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #eef3ff;
+  color: #3a5ad9;
+  font-size: 12px;
+  font-weight: 600;
+}
+.coord-detail {
+  color: #4a5a75;
+  font-size: 13px;
+  margin-top: 2px;
+}
+.coord-desired {
+  color: #3a5ad9;
+  font-size: 12px;
+  margin-top: 3px;
 }
 .review-status {
   display: inline-block;
@@ -284,6 +785,32 @@ onMounted(loadReservations)
 }
 .reject-button {
   color: #be4d5b;
+}
+.dialog-summary {
+  background: #f6f8fc;
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  font-size: 13px;
+  color: #344462;
+  line-height: 1.6;
+}
+.dialog-summary p {
+  margin: 2px 0;
+}
+.dialog-field {
+  margin-top: 8px;
+}
+.field-label {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: #344462;
+  margin-bottom: 8px;
+}
+.danger-confirm {
+  background: #d94c5f;
+  border-color: #d94c5f;
 }
 .reservation-pagination {
   margin-top: 20px;

@@ -53,6 +53,12 @@ jobs:
       - name: Check rescheduling consistency and background task authorization
         run: python backend/tests/test_agent_phase7.py
 
+      - name: Check proactive outbox atomicity, retry backoff, review alerts and slot diff dedup
+        run: python backend/tests/test_agent_phase8.py
+
+      - name: Check admin report consistency, AST SQL guard, audit log and coordination loop
+        run: python backend/tests/test_agent_phase9.py
+
       - name: Check multimodal document/image parsing, Vision fallback and injection guard
         run: python backend/tests/test_agent_multimodal.py
 

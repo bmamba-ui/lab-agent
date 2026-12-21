@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     # Milvus默认运行在本机的19530端口
     MILVUS_URI: str = "http://127.0.0.1:19530"
     CHECKPOINT_DATABASE_URL: str = ""
+    # 可选：管理端 Text-to-SQL 专用只读数据库连接串（配置后与主应用库隔离）
+    ANALYTICS_READONLY_DATABASE_URL: str = ""
+    ANALYTICS_SQL_TIMEOUT_SECONDS: float = 3.0
     USE_MCP_TOOLS: bool = False
 
     model_config = SettingsConfigDict(

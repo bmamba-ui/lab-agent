@@ -17,6 +17,7 @@ from app.services.admin_analytics import (
     detect_reservation_anomalies,
     generate_operations_report,
     generate_scheduling_advice,
+    list_sql_audit_logs,
     simulate_maintenance_or_closure_impact,
 )
 
@@ -63,27 +64,55 @@ def get_admin_utilization_analysis(
     current_user: User = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    """管理员专用：实验室与设备利用率、高峰时段及异常预约综合统计。"""
+    """管理员专用：实验室与设备利用率、高峰时段及异常预约综合统计（全维度共享同一时间窗）。"""
+    lab_util = analyze_lab_utilization(
+        db, days=days, date_from=date_from, date_to=date_to
+    )
+    eq_util = analyze_equipment_utilization(
+        db,
+        days=days,
+        date_from=date_from,
+        date_to=date_to,
+        lab_keyword=lab_keyword,
+    )
+    peak_hours = analyze_peak_hours(
+        db, days=days, date_from=date_from, date_to=date_to
+    )
+    anomalies = detect_reservation_anomalies(
+        db, days=days, date_from=date_from, date_to=date_to
+    )
+    advice = generate_scheduling_advice(
+        db,
+        days=days,
+        date_from=date_from,
+        date_to=date_to,
+        lab_stat=lab_util,
+        eq_stat=eq_util,
+        peak_stat=peak_hours,
+        anom_stat=anomalies,
+    )
     return Response.success(
         data={
-            "labUtilization": analyze_lab_utilization(
-                db, days=days, date_from=date_from, date_to=date_to
-            ),
-            "equipmentUtilization": analyze_equipment_utilization(
-                db,
-                days=days,
-                date_from=date_from,
-                date_to=date_to,
-                lab_keyword=lab_keyword,
-            ),
-            "peakHours": analyze_peak_hours(
-                db, days=days, date_from=date_from, date_to=date_to
-            ),
-            "anomalies": detect_reservation_anomalies(
-                db, days=days, date_from=date_from, date_to=date_to
-            ),
-            "advice": generate_scheduling_advice(db, days=days)["advice"],
+            "labUtilization": lab_util,
+            "equipmentUtilization": eq_util,
+            "peakHours": peak_hours,
+            "anomalies": anomalies,
+            "advice": advice["advice"],
         }
+    )
+
+
+@router.get("/sql-audit")
+def get_admin_sql_audit_logs(
+    status: str | None = Query(None, max_length=20),
+    user_id: int | None = Query(None, ge=1),
+    limit: int = Query(50, ge=1, le=100),
+    current_user: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """管理员专用：查看受控只读 SQL 统计查询审计日志（含成功、拦截与异常记录）。"""
+    return Response.success(
+        data=list_sql_audit_logs(db, status=status, user_id=user_id, limit=limit)
     )
 
 
