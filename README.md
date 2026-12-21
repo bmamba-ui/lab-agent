@@ -64,28 +64,7 @@
 
 ## 三、系统架构全景
 
-```mermaid
-flowchart LR
-    U["Vue 3 极简暖米白前端\n多会话 / SSE / 多模态上传 / 推荐与确认卡片\n主动提醒中心 / 偏好抽屉 / 管理端分析与审批"] -->|"JWT + 单句消息 / 附件 / 卡片动作"| API["FastAPI 后端"]
-
-    subgraph Agent["LangGraph Agent 引擎 (backend/app/ai)"]
-        Router["动态工具路由器 + 渐进式 Skills\nRBAC + 意图 + TaskContext 裁剪"]
-        Chat["chat 节点\n上下文裁剪 + TaskContext + 长期偏好 + 输出护栏"]
-        Tools["ToolNode (19 工具)\n确定性 ID 护栏 + RBAC 门禁 + 授权校验"]
-        Sync["sync_task_state\n确定性更新 TaskContext 与工作记忆"]
-        Router --> Chat --> Tools --> Sync --> Chat
-    end
-
-    API -->|"会话锁 + 多模态解析 + TraceCollector"| Agent
-    Agent <-->|"Checkpointer + TaskContext"| PG[("PostgreSQL 16\nAsyncPostgresSaver")]
-    Tools -->|"5个只读/规划工具\nFastMCP stdio"| MCP["FastMCP Server\nmcp_server.py"]
-    Tools -->|"search_lab_policies\nDense+BM25+RRF+Rerank"| MV[("Milvus 向量库\n10份手册 / 39章节块")]
-    MCP --> DB[("MySQL 9.7\n业务 / 会话 / Outbox / 主动任务\n多模态附件 / Traces / SQL审计")]
-    Tools -->|"14个鉴权/生命周期/主动/管理工具"| DB
-    API -->|"权威状态机 + 行锁 + 事务Outbox"| DB
-    Worker["后台调度与 Outbox 消费者\n候补检查 / 事件重试 / 过期扫描"] <--> DB
-    DB -.->|"Outbox 幂等补偿\n会话前 + 60s后台"| PG
-```
+![智研 LabSpace 系统架构全景](docs/images/architecture.png)
 
 ---
 
