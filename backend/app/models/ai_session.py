@@ -217,3 +217,66 @@ def ensure_ai_schema_columns(bind_engine) -> None:
                 conn.execute(
                     text("ALTER TABLE reservations ADD COLUMN rescheduled_from_id INTEGER NULL")
                 )
+    if inspector.has_table("proactive_event_logs"):
+        ev_cols = {col["name"] for col in inspector.get_columns("proactive_event_logs")}
+        with bind_engine.begin() as conn:
+            if "retry_count" not in ev_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE proactive_event_logs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"
+                    )
+                )
+            if "max_retries" not in ev_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE proactive_event_logs ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 5"
+                    )
+                )
+            if "next_retry_at" not in ev_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE proactive_event_logs ADD COLUMN next_retry_at DATETIME NULL"
+                    )
+                )
+    # 第九阶段：幂等创建管理端脱敏只读分析视图（严格排除 users.password 等敏感字段）
+    if inspector.has_table("users"):
+        dialect = bind_engine.dialect.name
+        with bind_engine.begin() as conn:
+            if dialect == "sqlite":
+                conn.execute(text("DROP VIEW IF EXISTS v_analytics_users"))
+                conn.execute(
+                    text(
+                        "CREATE VIEW v_analytics_users AS "
+                        "SELECT id, username, name, role, create_time FROM users"
+                    )
+                )
+            else:
+                conn.execute(
+                    text(
+                        "CREATE OR REPLACE VIEW v_analytics_users AS "
+                        "SELECT id, username, name, role, create_time FROM users"
+                    )
+                )
+    if (
+        inspector.has_table("reservations")
+        and inspector.has_table("lab")
+        and inspector.has_table("users")
+        and inspector.has_table("equipments")
+    ):
+        dialect = bind_engine.dialect.name
+        view_sql = (
+            "SELECT r.id, r.user_id, u.username, u.name AS user_name, u.role AS user_role, "
+            "r.lab_id, l.name AS lab_name, l.location AS lab_location, l.capacity AS lab_capacity, "
+            "r.equipment_id, e.name AS equipment_name, r.date, r.start_time, r.end_time, "
+            "r.status, r.review_remark, r.reviewed_at, r.rescheduled_from_id, r.create_time "
+            "FROM reservations r "
+            "JOIN users u ON r.user_id = u.id "
+            "JOIN lab l ON r.lab_id = l.id "
+            "LEFT JOIN equipments e ON r.equipment_id = e.id"
+        )
+        with bind_engine.begin() as conn:
+            if dialect == "sqlite":
+                conn.execute(text("DROP VIEW IF EXISTS v_analytics_reservations"))
+                conn.execute(text(f"CREATE VIEW v_analytics_reservations AS {view_sql}"))
+            else:
+                conn.execute(text(f"CREATE OR REPLACE VIEW v_analytics_reservations AS {view_sql}"))

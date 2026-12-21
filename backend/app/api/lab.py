@@ -9,7 +9,10 @@ from app.models.lab import Lab
 from app.models.equipment import Equipment
 from app.common.exception import BusinessException
 from app.common.response import Response
-from app.services.proactive_service import dispatch_business_event_isolated
+from app.services.proactive_service import (
+    enqueue_domain_event,
+    process_outbox_event_isolated,
+)
 from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 
@@ -175,11 +178,11 @@ def update_lab(
     for field, value in changes.items():
         setattr(lab, field, value)
 
-    # 6. 保存并返回结果
-    db.commit()
-    db.refresh(lab)
+    # 6. 同事务写入 Outbox 事件并保存返回结果
+    outbox_event = None
     if lab.status != 1 or "open_time" in changes or "close_time" in changes:
-        dispatch_business_event_isolated(
+        outbox_event = enqueue_domain_event(
+            db,
             "lab_disrupted",
             {
                 "lab_id": lab.id,
@@ -189,6 +192,10 @@ def update_lab(
                 "close_time": lab.close_time,
             },
         )
+    db.commit()
+    db.refresh(lab)
+    if outbox_event is not None:
+        process_outbox_event_isolated(outbox_event.id)
 
     return Response.success(
         message="修改实验室成功",

@@ -9,7 +9,10 @@ from app.dependencies.auth import get_current_admin, get_current_user
 from app.models.equipment import Equipment
 from app.models.lab import Lab
 from app.models.user import User
-from app.services.proactive_service import dispatch_business_event_isolated
+from app.services.proactive_service import (
+    enqueue_domain_event,
+    process_outbox_event_isolated,
+)
 from app.services.reservation_service import has_future_active_equipment_reservations
 from app.schemas.equipment import (
     EquipmentCreateRequest,
@@ -126,10 +129,10 @@ def update_equipment(
     for field, value in changes.items():
         setattr(equipment, field, value)
     equipment.lab = lab
-    commit_equipment(db, lab_id, name, equipment_id)
-    db.refresh(equipment)
+    outbox_event = None
     if equipment.status != 1 or equipment.quantity < 1:
-        dispatch_business_event_isolated(
+        outbox_event = enqueue_domain_event(
+            db,
             "equipment_disrupted",
             {
                 "equipment_id": equipment.id,
@@ -139,6 +142,10 @@ def update_equipment(
                 "quantity": equipment.quantity,
             },
         )
+    commit_equipment(db, lab_id, name, equipment_id)
+    db.refresh(equipment)
+    if outbox_event is not None:
+        process_outbox_event_isolated(outbox_event.id)
     return Response.success(
         message="修改设备成功", data=EquipmentResponse.model_validate(equipment)
     )

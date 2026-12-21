@@ -19,7 +19,10 @@ from app.models.reservation import (
 )
 from app.database import get_db, SessionLocal
 from app.dependencies.auth import get_current_user, get_current_admin
-from app.services.proactive_service import dispatch_business_event_isolated
+from app.services.proactive_service import (
+    enqueue_domain_event,
+    process_outbox_event_isolated,
+)
 from app.services.reservation_lifecycle import (
     COORDINATION_TYPE_NAMES,
     serialize_coordination,
@@ -261,8 +264,9 @@ def cancel_reservation(
         "start_time": reservation.start_time,
         "end_time": reservation.end_time,
     }
+    outbox_event = enqueue_domain_event(db, "reservation_released", released_payload)
     db.commit()
-    dispatch_business_event_isolated("reservation_released", released_payload)
+    process_outbox_event_isolated(outbox_event.id)
 
     return Response.success(message="预约已取消")
 
@@ -330,6 +334,12 @@ def get_reservation_list(
                 "end_time": reservation.end_time,
                 "remark": reservation.remark,
                 "status": reservation.status,
+                "review_remark": reservation.review_remark,
+                "reviewed_at": (
+                    reservation.reviewed_at.isoformat(timespec="seconds")
+                    if reservation.reviewed_at
+                    else None
+                ),
             }
         )
     return Response.success(data={"list": records, "total": total})
@@ -434,8 +444,9 @@ def review_reservation(
         "start_time": reservation.start_time,
         "end_time": reservation.end_time,
     }
+    outbox_event = enqueue_domain_event(db, "reservation_reviewed", review_payload)
     db.commit()
-    dispatch_business_event_isolated("reservation_reviewed", review_payload)
+    process_outbox_event_isolated(outbox_event.id)
     return Response.success(
         message="预约已通过" if data.status == 1 else "预约已拒绝",
         data={
@@ -525,11 +536,23 @@ def get_coordination_list(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
     status: int | None = Query(None, ge=0, le=3),
+    keywords: str | None = Query(None, max_length=100),
 ):
-    """管理员查看所有资源协调申请。"""
+    """管理员查看所有资源协调申请，支持状态筛选与关键字搜索。"""
     query = db.query(CoordinationRequest)
     if status is not None:
         query = query.filter(CoordinationRequest.status == status)
+    kw = (keywords or "").strip()
+    if kw:
+        query = query.join(CoordinationRequest.user).filter(
+            or_(
+                User.username.ilike(f"%{kw}%"),
+                User.name.ilike(f"%{kw}%"),
+                CoordinationRequest.title.ilike(f"%{kw}%"),
+                CoordinationRequest.reason.ilike(f"%{kw}%"),
+                CoordinationRequest.desired_change.ilike(f"%{kw}%"),
+            )
+        )
     total = query.count()
     rows = (
         query.options(
@@ -558,7 +581,7 @@ def handle_coordination_request(
     current_user: User = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    """管理员处理资源协调申请（同意或拒绝并填写回复）。"""
+    """管理员处理资源协调申请（同意或拒绝并填写回复），同事务写入 Outbox 通知申请人。"""
     req = db.query(CoordinationRequest).filter(CoordinationRequest.id == request_id).first()
     if req is None:
         raise BusinessException(code=404, message="协调申请不存在")
@@ -580,7 +603,21 @@ def handle_coordination_request(
     if updated != 1:
         db.rollback()
         raise BusinessException(code=400, message="协调申请状态已变化，请刷新后重试")
+    outbox_event = enqueue_domain_event(
+        db,
+        "coordination_handled",
+        {
+            "request_id": req.id,
+            "user_id": req.user_id,
+            "reservation_id": req.reservation_id,
+            "request_type": req.request_type,
+            "title": req.title,
+            "status": data.status,
+            "admin_reply": reply_text,
+        },
+    )
     db.commit()
+    process_outbox_event_isolated(outbox_event.id)
     return Response.success(
         message="协调申请已同意" if data.status == 1 else "协调申请已拒绝",
         data={"id": request_id, "status": data.status, "admin_reply": reply_text},

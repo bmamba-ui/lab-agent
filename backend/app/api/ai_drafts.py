@@ -23,7 +23,10 @@ from app.models.reservation import (
 from app.models.user import User
 from app.schemas.ai import SelectRecommendationRequest
 from app.services.ai_memory_service import learn_from_confirmed_reservation_isolated
-from app.services.proactive_service import dispatch_business_event_isolated
+from app.services.proactive_service import (
+    enqueue_domain_event,
+    process_outbox_event_isolated,
+)
 from app.services.ai_session_service import (
     _build_confirmed_response_from_outbox,
     _format_reservation_receipt,
@@ -481,12 +484,17 @@ async def confirm_draft(
             )
         )
         session.update_time = now_china()
+        outbox_event = (
+            enqueue_domain_event(db, "reservation_released", released_event_payload)
+            if released_event_payload is not None
+            else None
+        )
         db.commit()
 
         if learn_payload is not None:
             learn_from_confirmed_reservation_isolated(**learn_payload)
-        if released_event_payload is not None:
-            dispatch_business_event_isolated("reservation_released", released_event_payload)
+        if outbox_event is not None:
+            process_outbox_event_isolated(outbox_event.id)
 
         sync_res = await sync_pending_outbox_for_session(session_id)
         with SessionLocal() as read_db:

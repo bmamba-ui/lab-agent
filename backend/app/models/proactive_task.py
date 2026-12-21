@@ -172,7 +172,7 @@ class UserNotification(Base):
 
 class ProactiveEventLog(Base):
     __tablename__ = "proactive_event_logs"
-    __table_args__ = {"comment": "领域事件持久化日志表（支撑事件驱动与失败补偿）"}
+    __table_args__ = {"comment": "领域事件事务发件箱日志表（Transactional Outbox + 指数退避重试）"}
 
     event_type: Mapped[str] = mapped_column(
         String(40),
@@ -190,7 +190,25 @@ class ProactiveEventLog(Base):
         nullable=False,
         default="pending",
         index=True,
-        comment="处理状态：pending/processed/failed",
+        comment="处理状态：pending/processed/failed/dead_letter",
+    )
+    retry_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        comment="已失败重试次数",
+    )
+    max_retries: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=5,
+        comment="最大重试次数（达到后转入 dead_letter 待人工排查）",
+    )
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
+        index=True,
+        comment="下次可重试时间（用于指数退避补偿调度）",
     )
     processed_at: Mapped[datetime | None] = mapped_column(
         DateTime,

@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, timedelta
+import hashlib
 import json
 import logging
 from typing import Literal
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -58,12 +59,25 @@ EVENT_TYPE_NAMES = {
     "slot_available": "资源空闲提醒",
     "start_reminder": "预约即将开始",
     "review_result": "审核结果通知",
+    "coordination_result": "协调申请处理结果",
     "equipment_disruption": "设备/实验室异常预警",
     "task_failed": "后台任务异常",
 }
 
 MAX_WATCH_DAYS = 30
 MAX_ACTIVE_TASKS_PER_USER = 20
+DEFAULT_SLOT_COOLDOWN_SECONDS = 1800
+EVENT_MAX_RETRIES = 5
+EVENT_BASE_BACKOFF_SECONDS = 30
+EVENT_MAX_BACKOFF_SECONDS = 3600
+
+
+def _slot_fingerprint(card: dict) -> str:
+    """生成单个可用候选资源的稳定指纹，用于集合差集对比与冷却期去重。"""
+    return (
+        f"{card['date']}:{card['lab_id']}:{card.get('equipment_id') or 0}:"
+        f"{card['start_time']}-{card['end_time']}"
+    )
 
 
 def _parse_json(raw: str | None, default):
@@ -202,6 +216,7 @@ def create_watch_task(
     notify_once: bool | None = None,
     expire_days: int | None = None,
     check_interval_seconds: int = 300,
+    cooldown_seconds: int = DEFAULT_SLOT_COOLDOWN_SECONDS,
     title: str = "",
 ) -> dict:
     """创建持久化的主动监控/提醒/候补任务。"""
@@ -278,6 +293,7 @@ def create_watch_task(
             if notify_once is None:
                 eff_notify_once = (d_from == d_to)
 
+        safe_cooldown = max(60, min(int(cooldown_seconds or DEFAULT_SLOT_COOLDOWN_SECONDS), 86400))
         conditions = {
             "resource_type": eff_res_type,
             "lab_keyword": lab_kw,
@@ -289,6 +305,9 @@ def create_watch_task(
             "earliest_start": e_start,
             "latest_end": l_end,
             "preferred_location": (preferred_location or "").strip(),
+            "known_slots": [],
+            "notified_slots": {},
+            "cooldown_seconds": safe_cooldown,
         }
         end_dt = datetime.combine(
             date.fromisoformat(d_to),
@@ -371,18 +390,25 @@ def create_watch_task(
             eff_title = (title or "").strip()[:120] or f"审核追踪：预约 #{res.id} {res_name}"
             eff_notify_once = True
         else:
-            # 监控该用户全部当前待审核预约
+            # 监控该用户全部当前及未来新建待审核预约的审核结果
             pending_ids = [
                 row[0]
                 for row in db.query(Reservation.id)
                 .filter(Reservation.user_id == user_id, Reservation.status == 0)
                 .all()
             ]
+            baseline_max_id = (
+                db.query(func.max(Reservation.id))
+                .filter(Reservation.user_id == user_id, Reservation.status.in_([1, 2]))
+                .scalar()
+                or 0
+            )
             span_days = max(1, min(int(expire_days or 14), MAX_WATCH_DAYS))
             expires_at = now_dt + timedelta(days=span_days)
             conditions = {
                 "reservation_id": None,
                 "tracked_ids": pending_ids,
+                "baseline_max_id": int(baseline_max_id),
                 "since": now_dt.isoformat(timespec="seconds"),
             }
             eff_notify_once = False if notify_once is None else bool(notify_once)
@@ -594,7 +620,7 @@ def _evaluate_slot_watch(db: Session, task: AgentWatchTask, now_dt: datetime) ->
         cur += timedelta(days=1)
 
     matched_cards: list[dict] = []
-    # 分批每次最多 7 天调用规划器，支持长达两周/30天的空闲监控
+    # 分批每次最多 7 天调用规划器，支持长达两周/30天的空闲监控；放宽扫描上限避免新释放资源被已有空位遮蔽
     for offset in range(0, len(all_dates), 7):
         chunk = all_dates[offset : offset + 7]
         query = {
@@ -607,7 +633,7 @@ def _evaluate_slot_watch(db: Session, task: AgentWatchTask, now_dt: datetime) ->
             "latest_end": cond.get("latest_end"),
             "preferred_location": cond.get("preferred_location", ""),
             "date_mode": "any",
-            "limit": 3,
+            "limit": 10,
         }
         if len(chunk) == 1:
             query["reservation_date"] = chunk[0]
@@ -618,47 +644,110 @@ def _evaluate_slot_watch(db: Session, task: AgentWatchTask, now_dt: datetime) ->
         except BusinessException:
             continue
         matched_cards.extend(plan.get("recommendations", []))
-        if len(matched_cards) >= 3:
+        if len(matched_cards) >= 30:
             break
 
-    if not matched_cards:
+    # 按指纹去重并保持优先级排序
+    current_map: dict[str, dict] = {}
+    for card in matched_cards:
+        fp = _slot_fingerprint(card)
+        if fp not in current_map:
+            current_map[fp] = card
+
+    prev_known = set(cond.get("known_slots") or [])
+    cooldown_sec = max(60, int(cond.get("cooldown_seconds") or DEFAULT_SLOT_COOLDOWN_SECONDS))
+    raw_notified = cond.get("notified_slots") or {}
+    notified_map: dict[str, str] = {}
+    for fp, ts_str in raw_notified.items():
+        try:
+            ts_dt = datetime.fromisoformat(str(ts_str))
+            if (now_dt - ts_dt).total_seconds() <= 7 * 86400:
+                notified_map[fp] = str(ts_str)
+        except ValueError:
+            continue
+
+    current_fps = list(current_map.keys())[:50]
+    if not current_map:
+        if prev_known or len(notified_map) != len(raw_notified):
+            cond["known_slots"] = []
+            cond["notified_slots"] = notified_map
+            task.conditions_json = json.dumps(cond, ensure_ascii=False)
+        return 0
+
+    # 计算本次相对于上一次巡检的新增可用资源差集，并应用单资源冷却期避免频繁抢退刷屏
+    new_cards: list[dict] = []
+    new_fps: list[str] = []
+    for fp, card in current_map.items():
+        if fp in prev_known:
+            continue
+        last_ts = notified_map.get(fp)
+        if last_ts:
+            try:
+                if (now_dt - datetime.fromisoformat(last_ts)).total_seconds() < cooldown_sec:
+                    continue
+            except ValueError:
+                pass
+        new_cards.append(card)
+        new_fps.append(fp)
+
+    cond["known_slots"] = current_fps
+    cond["notified_slots"] = notified_map
+    if not new_cards:
+        task.conditions_json = json.dumps(cond, ensure_ascii=False)
         return 0
 
     created_count = 0
-    top_cards = matched_cards[:3]
+    top_cards = new_cards[:5]
     primary = top_cards[0]
-    dedup_key = (
-        f"slot_watch:{task.id}:{primary['date']}:{primary['lab_id']}:"
-        f"{primary.get('equipment_id') or 0}:{primary['start_time']}-{primary['end_time']}"
+    batch_sig = hashlib.sha1("|".join(sorted(new_fps)).encode("utf-8")).hexdigest()[:16]
+    bucket = int(now_dt.timestamp() // cooldown_sec)
+    dedup_key = f"slot_watch:{task.id}:{batch_sig}:{bucket}"
+
+    is_incremental = bool(prev_known)
+    lead_line = (
+        f"你关注的「{task.title}」检测到新增可用空闲资源（实时核验可用，尚未自动下单）："
+        if is_incremental
+        else f"你关注的「{task.title}」已检测到可用空闲时段（实时核验可用，尚未自动下单）："
     )
-    lines = [
-        f"你关注的「{task.title}」已检测到可用空闲时段（实时核验可用，尚未自动下单）：",
-    ]
-    for idx, card in enumerate(top_cards, 1):
+    lines = [lead_line]
+    for idx, card in enumerate(top_cards[:3], 1):
         eq_part = f" · {card['equipment_name']}" if card.get("equipment_name") else ""
         lines.append(
             f"{idx}. {card['date']} {card['start_time']}–{card['end_time']} | "
             f"{card['lab_name']}{eq_part}（{card.get('location') or ''}，容纳{card.get('capacity')}人）"
         )
+    if len(new_cards) > 3:
+        lines.append(f"……另有 {len(new_cards) - 3} 个新增可用时段，可在 AI 助手中查看完整列表。")
     lines.append("请尽快在 AI 助手中确认或前往预约页面提交申请。")
 
+    title_prefix = "发现新增可用资源：" if is_incremental else "发现可用空闲资源："
     _, created = emit_notification(
         db,
         user_id=task.user_id,
         task_id=task.id,
         event_type="slot_available",
-        title=f"发现可用空闲资源：{primary['lab_name']}"
+        title=f"{title_prefix}{primary['lab_name']}"
         + (f"·{primary['equipment_name']}" if primary.get("equipment_name") else ""),
         content="\n".join(lines),
         dedup_key=dedup_key,
-        payload={"taskId": task.id, "slots": top_cards},
+        payload={
+            "taskId": task.id,
+            "slots": top_cards,
+            "newlyAvailableSlots": top_cards,
+            "allAvailableCount": len(current_map),
+        },
     )
     if created:
+        now_iso = now_dt.isoformat(timespec="seconds")
+        for fp in new_fps:
+            notified_map[fp] = now_iso
+        cond["notified_slots"] = notified_map
         created_count += 1
         task.trigger_count += 1
         task.last_triggered_at = now_dt
         if task.notify_once:
             task.status = "completed"
+    task.conditions_json = json.dumps(cond, ensure_ascii=False)
     return created_count
 
 
@@ -725,12 +814,25 @@ def _evaluate_start_reminder(db: Session, task: AgentWatchTask, now_dt: datetime
     return 0
 
 
-def _evaluate_review_watch(db: Session, task: AgentWatchTask, now_dt: datetime) -> int:
+def _evaluate_review_watch(
+    db: Session,
+    task: AgentWatchTask,
+    now_dt: datetime,
+    *,
+    event_payload: dict | None = None,
+) -> int:
     cond = _parse_json(task.conditions_json, {})
     res_id = cond.get("reservation_id")
+    hint_res_id = (
+        int(event_payload["reservation_id"])
+        if isinstance(event_payload, dict) and event_payload.get("reservation_id") is not None
+        else None
+    )
     created_count = 0
 
     if res_id is not None:
+        if hint_res_id is not None and int(res_id) != hint_res_id:
+            return 0
         res = (
             db.query(Reservation)
             .options(joinedload(Reservation.lab), joinedload(Reservation.equipment))
@@ -748,35 +850,60 @@ def _evaluate_review_watch(db: Session, task: AgentWatchTask, now_dt: datetime) 
                 task.last_triggered_at = now_dt
         return created_count
 
-    # 监控用户所有待审核预约的状态变化
-    tracked_ids = list(cond.get("tracked_ids") or [])
+    # 监控用户所有待审核及后续新提交预约的审核状态变化：
+    # 1) 事件驱动直达：优先按事件中的 reservation_id 精确查询；
+    # 2) 定时扫描兜底：结合 tracked_ids、baseline_max_id 与 since 时间窗，避免两次巡检之间快速提交并审核完成导致漏发。
+    tracked_ids = [int(x) for x in (cond.get("tracked_ids") or []) if x is not None]
     current_pending = [
         r[0]
         for r in db.query(Reservation.id)
         .filter(Reservation.user_id == task.user_id, Reservation.status == 0)
         .all()
     ]
-    all_watch_ids = sorted(set(tracked_ids) | set(current_pending))
-    if all_watch_ids:
+    watch_ids = set(tracked_ids) | set(current_pending)
+    if hint_res_id is not None:
+        watch_ids.add(hint_res_id)
+
+    match_clauses = []
+    if watch_ids:
+        match_clauses.append(Reservation.id.in_(sorted(watch_ids)))
+
+    since_dt: datetime | None = None
+    if cond.get("since"):
+        try:
+            since_dt = datetime.fromisoformat(str(cond["since"]))
+        except ValueError:
+            since_dt = None
+
+    if "baseline_max_id" in cond and cond.get("baseline_max_id") is not None:
+        match_clauses.append(Reservation.id > int(cond["baseline_max_id"]))
+        if since_dt is not None:
+            match_clauses.append(Reservation.reviewed_at > since_dt)
+    elif since_dt is not None:
+        match_clauses.append(Reservation.reviewed_at >= since_dt)
+
+    if match_clauses:
         reviewed_rows = (
             db.query(Reservation)
             .options(joinedload(Reservation.lab), joinedload(Reservation.equipment))
             .filter(
                 Reservation.user_id == task.user_id,
-                Reservation.id.in_(all_watch_ids),
                 Reservation.status.in_([1, 2]),
+                or_(*match_clauses),
             )
+            .order_by(Reservation.id.asc())
             .all()
         )
         for res in reviewed_rows:
             created_count += _notify_review_result(db, res, task_id=task.id)
-        cond["tracked_ids"] = current_pending
-        task.conditions_json = json.dumps(cond, ensure_ascii=False)
-        if created_count:
-            task.trigger_count += created_count
-            task.last_triggered_at = now_dt
-            if task.notify_once:
-                task.status = "completed"
+
+    cond["tracked_ids"] = current_pending
+    task.conditions_json = json.dumps(cond, ensure_ascii=False)
+    if created_count:
+        task.trigger_count += created_count
+        task.last_triggered_at = now_dt
+        if task.notify_once:
+            task.status = "completed"
     return created_count
 
 
@@ -867,19 +994,31 @@ def _evaluate_disruption_watch(db: Session, task: AgentWatchTask, now_dt: dateti
     return created_count
 
 
-def _evaluate_task_core(db: Session, task: AgentWatchTask, now_dt: datetime) -> int:
+def _evaluate_task_core(
+    db: Session,
+    task: AgentWatchTask,
+    now_dt: datetime,
+    *,
+    event_payload: dict | None = None,
+) -> int:
     if task.task_type == "slot_watch":
         return _evaluate_slot_watch(db, task, now_dt)
     if task.task_type == "start_reminder":
         return _evaluate_start_reminder(db, task, now_dt)
     if task.task_type == "review_watch":
-        return _evaluate_review_watch(db, task, now_dt)
+        return _evaluate_review_watch(db, task, now_dt, event_payload=event_payload)
     if task.task_type == "disruption_watch":
         return _evaluate_disruption_watch(db, task, now_dt)
     raise ValueError(f"未知任务类型: {task.task_type}")
 
 
-def run_single_task(db: Session, task: AgentWatchTask, now_dt: datetime | None = None) -> dict:
+def run_single_task(
+    db: Session,
+    task: AgentWatchTask,
+    now_dt: datetime | None = None,
+    *,
+    event_payload: dict | None = None,
+) -> dict:
     """执行单条持久化后台任务，包含过期控制与指数退避重试策略。"""
     now_dt = now_dt or now_china()
     if task.status != "active":
@@ -891,7 +1030,10 @@ def run_single_task(db: Session, task: AgentWatchTask, now_dt: datetime | None =
         return {"taskId": task.id, "status": "expired", "triggered": 0}
 
     try:
-        triggered = _evaluate_task_core(db, task, now_dt)
+        if event_payload is not None:
+            triggered = _evaluate_task_core(db, task, now_dt, event_payload=event_payload)
+        else:
+            triggered = _evaluate_task_core(db, task, now_dt)
         task.last_run_at = now_dt
         task.retry_count = 0
         task.last_error = None
@@ -946,30 +1088,165 @@ def run_user_task_immediately(db: Session, user_id: int, task_id: int) -> dict:
     return {"result": res, "task": serialize_task(task)}
 
 
-def process_due_tasks(db: Session, *, now_dt: datetime | None = None, limit: int = 50) -> dict:
-    """扫描并执行所有到期（或已过期）的持久化后台任务。支持服务重启后自动续跑。"""
+def enqueue_domain_event(
+    db: Session,
+    event_type: str,
+    payload: dict,
+    *,
+    max_retries: int = EVENT_MAX_RETRIES,
+) -> ProactiveEventLog:
+    """Transactional Outbox：在当前业务事务内写入领域事件记录（不提前 commit）。
+
+    调用方提交业务事务时，业务变更与事件记录原子落库；若业务回滚，事件一并回滚；
+    若提交后即时消费失败或进程崩溃，后台调度器会自动按指数退避策略补偿处理。
+    """
+    ev = ProactiveEventLog(
+        event_type=event_type,
+        payload_json=json.dumps(payload, ensure_ascii=False),
+        status="pending",
+        retry_count=0,
+        max_retries=max(1, int(max_retries)),
+        next_retry_at=None,
+    )
+    db.add(ev)
+    db.flush()
+    return ev
+
+
+def _process_single_outbox_event(
+    db: Session, ev: ProactiveEventLog, now_dt: datetime
+) -> dict:
+    """消费单条 Outbox 领域事件：使用 savepoint 隔离业务副作用，失败后按指数退避安排重试，超限转死信。"""
+    if ev.status in ("processed", "dead_letter"):
+        return {"eventId": ev.id, "status": ev.status, "processed": False, "skipped": True, "triggered": 0}
+
+    payload = _parse_json(ev.payload_json, {})
+    was_retry = ev.status == "failed" or int(ev.retry_count or 0) > 0
+    try:
+        with db.begin_nested():
+            res = _handle_domain_event(db, ev.event_type, payload, now_dt)
+        ev.status = "processed"
+        ev.processed_at = now_dt
+        ev.error_message = None
+        ev.next_retry_at = None
+        return {
+            "eventId": ev.id,
+            "status": "processed",
+            "processed": True,
+            "retried": was_retry,
+            "triggered": int(res.get("triggered", 0)),
+        }
+    except Exception as exc:
+        ev.retry_count = int(ev.retry_count or 0) + 1
+        ev.error_message = f"{type(exc).__name__}: {exc}"[:500]
+        max_r = int(ev.max_retries or EVENT_MAX_RETRIES)
+        if ev.retry_count >= max_r:
+            ev.status = "dead_letter"
+            ev.next_retry_at = None
+            logger.error(
+                "领域事件达到最大重试次数，已转入死信队列待排查: event_id=%s type=%s retries=%s/%s err=%s",
+                ev.id,
+                ev.event_type,
+                ev.retry_count,
+                max_r,
+                ev.error_message,
+            )
+        else:
+            ev.status = "failed"
+            backoff_seconds = min(
+                EVENT_MAX_BACKOFF_SECONDS,
+                EVENT_BASE_BACKOFF_SECONDS * (2 ** (ev.retry_count - 1)),
+            )
+            ev.next_retry_at = now_dt + timedelta(seconds=backoff_seconds)
+            logger.exception(
+                "领域事件处理失败，将于 %s 秒后自动补偿重试: event_id=%s type=%s retry=%s/%s",
+                backoff_seconds,
+                ev.id,
+                ev.event_type,
+                ev.retry_count,
+                max_r,
+            )
+        return {
+            "eventId": ev.id,
+            "status": ev.status,
+            "processed": False,
+            "retried": was_retry,
+            "triggered": 0,
+            "retryCount": ev.retry_count,
+            "nextRetryAt": ev.next_retry_at.isoformat(timespec="seconds") if ev.next_retry_at else None,
+            "error": ev.error_message,
+        }
+
+
+def process_outbox_event(
+    db: Session, event_id: int, *, now_dt: datetime | None = None
+) -> dict:
+    """按事件 ID 幂等消费单条 Outbox 事件（MySQL/PG 使用 SKIP LOCKED 防并发重复消费）。"""
     now_dt = now_dt or now_china()
-    # 先处理待补发的事件日志
-    pending_events = (
+    q = db.query(ProactiveEventLog).filter(ProactiveEventLog.id == event_id)
+    if db.bind is not None and db.bind.dialect.name != "sqlite":
+        q = q.with_for_update(skip_locked=True)
+    ev = q.first()
+    if ev is None:
+        return {"eventId": event_id, "status": "skipped", "processed": False, "triggered": 0}
+    res = _process_single_outbox_event(db, ev, now_dt)
+    db.commit()
+    return res
+
+
+def process_outbox_event_isolated(event_id: int) -> None:
+    """业务提交后的低延迟即时消费包装器：独立会话运行，失败不影响已提交主业务，由调度器自动补偿重试。"""
+    try:
+        with SessionLocal() as db:
+            process_outbox_event(db, event_id)
+    except Exception:
+        logger.exception("即时消费 Outbox 事件异常（已保留在发件箱等待后台补偿重试）: event_id=%s", event_id)
+
+
+def process_due_tasks(db: Session, *, now_dt: datetime | None = None, limit: int = 50) -> dict:
+    """扫描并执行所有到期 Outbox 事件（含失败退避重试）及持久化后台任务。支持服务重启后自动续跑。"""
+    now_dt = now_dt or now_china()
+    # 1. 先处理待消费与到达重试时间的失败 Outbox 事件（dead_letter 不再自动重试）
+    due_events_q = (
         db.query(ProactiveEventLog)
-        .filter(ProactiveEventLog.status == "pending")
+        .filter(
+            or_(
+                ProactiveEventLog.status == "pending",
+                and_(
+                    ProactiveEventLog.status == "failed",
+                    ProactiveEventLog.retry_count < ProactiveEventLog.max_retries,
+                    or_(
+                        ProactiveEventLog.next_retry_at.is_(None),
+                        ProactiveEventLog.next_retry_at <= now_dt,
+                    ),
+                ),
+            )
+        )
         .order_by(ProactiveEventLog.id.asc())
         .limit(20)
-        .all()
     )
-    events_processed = 0
-    for ev in pending_events:
-        try:
-            payload = _parse_json(ev.payload_json, {})
-            _handle_domain_event(db, ev.event_type, payload, now_dt)
-            ev.status = "processed"
-            ev.processed_at = now_dt
-            events_processed += 1
-        except Exception as exc:
-            ev.status = "failed"
-            ev.error_message = f"{type(exc).__name__}: {exc}"[:500]
-            logger.exception("补发领域事件失败: event_id=%s", ev.id)
+    if db.bind is not None and db.bind.dialect.name != "sqlite":
+        due_events_q = due_events_q.with_for_update(skip_locked=True)
 
+    due_events = due_events_q.all()
+    events_processed = 0
+    events_retried = 0
+    events_failed = 0
+    events_dead_letter = 0
+    event_triggered = 0
+    for ev in due_events:
+        res = _process_single_outbox_event(db, ev, now_dt)
+        if res.get("processed"):
+            events_processed += 1
+            event_triggered += int(res.get("triggered", 0))
+            if res.get("retried"):
+                events_retried += 1
+        elif res.get("status") == "dead_letter":
+            events_dead_letter += 1
+        elif res.get("status") == "failed":
+            events_failed += 1
+
+    # 2. 扫描并执行所有到期（或已过期）的持久化后台任务
     query = (
         db.query(AgentWatchTask)
         .filter(
@@ -988,17 +1265,22 @@ def process_due_tasks(db: Session, *, now_dt: datetime | None = None, limit: int
 
     tasks = query.all()
     checked = 0
-    triggered = 0
+    task_triggered = 0
     for task in tasks:
         res = run_single_task(db, task, now_dt)
         checked += 1
-        triggered += res.get("triggered", 0)
+        task_triggered += res.get("triggered", 0)
 
     db.commit()
     return {
         "checked": checked,
-        "triggered": triggered,
+        "triggered": task_triggered + event_triggered,
+        "taskTriggered": task_triggered,
+        "eventTriggered": event_triggered,
         "eventsProcessed": events_processed,
+        "eventsRetried": events_retried,
+        "eventsFailed": events_failed,
+        "eventsDeadLetter": events_dead_letter,
     }
 
 
@@ -1043,13 +1325,53 @@ def _handle_domain_event(
         for task in tasks:
             cond = _parse_json(task.conditions_json, {})
             if cond.get("reservation_id") in (None, target_res_id):
-                res = run_single_task(db, task, now_dt)
+                res = run_single_task(db, task, now_dt, event_payload=payload)
                 triggered += res.get("triggered", 0)
 
         # 如果被管理员拒绝，也会释放原占用时段 -> 同步唤醒候补监控任务
         if payload.get("status") == 2 and payload.get("date"):
             sub = _handle_domain_event(db, "reservation_released", payload, now_dt)
             triggered += sub.get("triggered", 0)
+
+    elif event_type == "coordination_handled":
+        target_user_id = payload.get("user_id")
+        req_id = payload.get("request_id")
+        req_status = payload.get("status")
+        if target_user_id and req_id and req_status in (1, 2):
+            decision = "已同意" if req_status == 1 else "已拒绝"
+            title_text = (payload.get("title") or "资源协调申请").strip()
+            res_part = (
+                f"（关联预约 #{payload['reservation_id']}）"
+                if payload.get("reservation_id")
+                else ""
+            )
+            reply_part = (
+                f"\n管理员回复：{payload['admin_reply']}"
+                if (payload.get("admin_reply") or "").strip()
+                else ""
+            )
+            _, created = emit_notification(
+                db,
+                user_id=int(target_user_id),
+                task_id=None,
+                event_type="coordination_result",
+                title=f"资源协调申请{decision}：#{req_id} {title_text}"[:120],
+                content=(
+                    f"你提交的资源协调申请 #{req_id}「{title_text}」{res_part}"
+                    f"已由管理员处理，结果为「{decision}」。{reply_part}"
+                ),
+                dedup_key=f"coordination_result:{target_user_id}:{req_id}:{req_status}",
+                payload={
+                    "requestId": req_id,
+                    "reservationId": payload.get("reservation_id"),
+                    "requestType": payload.get("request_type"),
+                    "status": req_status,
+                    "statusName": decision,
+                    "adminReply": payload.get("admin_reply"),
+                },
+            )
+            if created:
+                triggered += 1
 
     elif event_type in ("equipment_disrupted", "lab_disrupted"):
         # 1. 立即执行所有活跃的故障监控任务
@@ -1119,27 +1441,12 @@ def dispatch_business_event(
     *,
     now_dt: datetime | None = None,
 ) -> dict:
-    """记录持久化事件日志并立即分发处理。"""
+    """写入 Outbox 事件日志并立即尝试消费（失败后自动进入指数退避补偿队列）。"""
     now_dt = now_dt or now_china()
-    ev = ProactiveEventLog(
-        event_type=event_type,
-        payload_json=json.dumps(payload, ensure_ascii=False),
-        status="pending",
-    )
-    db.add(ev)
-    db.flush()
-    try:
-        res = _handle_domain_event(db, event_type, payload, now_dt)
-        ev.status = "processed"
-        ev.processed_at = now_dt
-        db.commit()
-        return res
-    except Exception as exc:
-        ev.status = "failed"
-        ev.error_message = f"{type(exc).__name__}: {exc}"[:500]
-        db.commit()
-        logger.exception("领域事件分发失败: event_type=%s", event_type)
-        return {"triggered": 0, "error": ev.error_message}
+    ev = enqueue_domain_event(db, event_type, payload)
+    res = _process_single_outbox_event(db, ev, now_dt)
+    db.commit()
+    return res
 
 
 def dispatch_business_event_isolated(event_type: str, payload: dict) -> None:
@@ -1160,12 +1467,20 @@ async def run_proactive_scheduler_loop(interval_seconds: int = 30):
                     return process_due_tasks(db)
 
             stats = await asyncio.to_thread(_tick)
-            if stats["checked"] or stats["eventsProcessed"]:
+            if (
+                stats["checked"]
+                or stats["eventsProcessed"]
+                or stats["eventsFailed"]
+                or stats["eventsDeadLetter"]
+            ):
                 logger.info(
-                    "主动式后台调度完成: checked=%s triggered=%s events=%s",
+                    "主动式后台调度完成: checked=%s triggered=%s events=%s retried=%s failed=%s dead_letter=%s",
                     stats["checked"],
                     stats["triggered"],
                     stats["eventsProcessed"],
+                    stats["eventsRetried"],
+                    stats["eventsFailed"],
+                    stats["eventsDeadLetter"],
                 )
         except asyncio.CancelledError:
             raise
