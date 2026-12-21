@@ -1,4 +1,4 @@
-# 智研 LabSpace — 基于 LangGraph 的实验室预约与智能管理 Agent 平台
+# 智研 LabSpace — 基于 LangGraph 的实验室资源管理与智能调度 Agent 平台
 
 [![LabSpace CI](https://github.com/bmamba-ui/lab-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/bmamba-ui/lab-agent/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
@@ -9,65 +9,89 @@
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16_Checkpointer-4169E1?logo=postgresql&logoColor=white)
 ![MySQL](https://img.shields.io/badge/MySQL-9.7_Business_DB-4479A1?logo=mysql&logoColor=white)
 
-面向高校实验室资源管理与预约场景的全栈 AI Agent 平台。系统覆盖实验室/设备管理、预约审批与数据看板等完整业务闭环，并围绕 **生产级可控 Agent 工程化落地** 进行了系统性构建：涵盖 **Agentic RAG 三段式检索漏斗**、**Neuro-Symbolic 智能预约规划与交互式推荐卡片**、**显式多轮任务状态管理**、**用户级跨会话长期记忆**、**轻量级全链路可观测性监控**、**确定性 ID 溯源护栏与 FastMCP 解耦**、**PostgreSQL + MySQL 双库持久化与 Transactional Outbox 幂等补偿**，以及 **InnoDB 行级悲观锁防超订**与 **9 维度 41 题自动化评测体系**。
+面向高校实验室资源管理、预约调度与运营分析场景的全栈生产级 AI Agent 平台。系统覆盖学生端预约全生命周期与管理员端智能决策分析闭环，围绕 **可控、可恢复、可主动执行、可量化评测** 完成了十个阶段的系统性工程演进：涵盖 **统一强类型任务上下文（`TaskContext`）**、**渐进式可复用 `Skills` 能力层**、**意图 + 状态 + RBAC 动态工具路由（19 个业务工具）**、**多日期/多资源约束规划与冲突自主恢复**、**事务发件箱（Transactional Outbox）驱动的主动式后台监控 Agent**、**管理端只读业务分析与 `sqlglot` AST 校验 Text-to-SQL**、**多模态文档/图片解析与间接注入防护**、**Agentic RAG 三段式检索漏斗**，以及 **176 条专项自动化测试 + V6 真实大模型数据库终态评测（10/10）**。
 
 ---
 
-## 一、核心工程亮点
+## 一、十阶段工程演进全景
 
-1. **Agentic RAG + 三段式检索漏斗**
-   - 内置 10 份真实实验室管理规范与大型仪器操作手册（按 Markdown 章节结构化切片为 39 个语义块，注入 `【文档｜章节】` 上下文前缀）。
-   - 采用 **Milvus 稠密向量 + 中英 2-gram BM25 + RRF 融合 + Cross-Encoder（`bge-reranker-base`）精排**。检索专项评测覆盖 10 份文档的 39 个章节，单独统计库内无答案与无关提问的空结果率。
-   - 重构为 Agent 按需调用的检索工具 `search_lab_policies`，支持自主改写 Query 与章节级溯源，端到端冗余 RAG 率由 `100%` 降至 `0%`。
-
-2. **Neuro-Symbolic 智能预约规划 + 结构化推荐卡片**
-   - 针对“跨室找可用 RTX4090”“按人数找空闲实验室”“时段冲突找最近备选”等开放式约束场景，采用 **LLM 提取约束 + 确定性区间求补引擎**（[reservation_planner.py](backend/app/services/reservation_planner.py)），单次批量查询零 N+1，支持当天分钟级回退与多目标可解释排序（时间偏移最小 → 容量最贴合 → 当天更不拥挤），与正式预约共用单一事实来源校验服务。
-   - 前端将规划方案渲染为可一键点击的**结构化推荐卡片**，用户点击「选择此方案」后经 `POST /api/ai/messages/{id}/select-recommendation` 实时复核可用性并 **0 LLM 开销**直接生成权威待确认草稿卡片。
-
-3. **显式多轮任务状态管理（Working Memory）**
-   - 在 LangGraph `ChatState` 中维护显式任务状态（`active_task`、`active_draft`、`recommendations`、`constraints`），编排图扩展为 `START → chat → tools → sync_task_state → chat`，由零 LLM 开销的确定性后置节点自动同步状态至 PostgreSQL Checkpointer。
-   - 提供 `update_active_reservation_draft` 工具，支持从推荐方案直选（`recommendation_rank`）、确定性时间平移（如“往后推半小时”→ `shift_minutes=30`）与备注增量修改；**前端点击推荐卡片与聊天打字修改共享同一份状态**，旧待确认草稿自动标记 `superseded` 防止误确认。
-
-4. **用户级跨会话长期记忆（Long-Term Memory）**
-   - 新增按 `user_id` 强隔离的 `ai_user_memories` 偏好画像表，支持在 AI 助手「偏好记忆」抽屉或对话内 `manage_user_memory` 工具随时查看、修改、启停与一键清空；用户确认提交预约时自动沉淀常用实验室、设备、时段与时长。
-   - 每轮按当前账号读取偏好。询问本人偏好时可直接使用已加载的结果，空记录会标明尚未设置，关闭记忆时不注入偏好。读取失败或用户要求复核时再调用 `get`。预约前仍需实时核验资源与冲突。
-
-5. **轻量级 Agent 全链路可观测性**
-   - 内置 `ai_traces` 链路表与零侵入 `TraceCollector`（采集异常静默降级不阻塞对话），自动记录每次请求的 `trace_id`、TTFT、总耗时、LLM 调用次数、Token、工具耗时与报错、确定性护栏命中、RAG 检索质量及草稿产出。
-   - 提供管理员专用聚合接口（`GET /api/ai/observability/summary` & `/traces`）与工作台可视化面板，实时监控 P50/P95 延迟、草稿确认率/放弃率/迭代数与 Outbox 同步积压。
-
-6. **确定性护栏、MCP 解耦、双库 Outbox 与高并发一致性**
-   - LangGraph `ToolNode` `awrap_tool_call` 实现**确定性 ID 溯源护栏**；5 个公共只读/规划工具抽离为标准 **FastMCP Server**（共 12 个唯一工具）；视图级上下文裁剪使 6 轮压测单次输入 Token 降 **36.1%**。
-   - 预约提交采用 **InnoDB 资源粒度行级悲观锁 + 当前读冲突校验**（设备按 `equipment_id` 判冲突并拦截带未来预约的跨室调动）与 `Idempotency-Key` 幂等防重；草稿确认走统一会话锁 + 单向状态机 + **Transactional Outbox**（固定消息 ID `outbox_{id}` + `state_patch_json` 原子清状态 + 60s 后台补偿 + 去重上下文兜底）。
+| 阶段 | 核心方向 | 关键落地能力 | 专项测试 |
+|---|---|---|---:|
+| **第一阶段** | 业务可靠性与执行安全 | 统一规则校验、人数/时间窗/GPU 周额度校验、虚假成功话术拦截、SSE 流式输出保护、记忆清空二次确认 | 16/16 ✅ |
+| **第二阶段** | 复杂任务规划与约束求解 | 多日期联合/备选规划（`all`/`any`）、整间+设备组合（`bundle`）、增量 `replan`、整组事务提交与回滚 | 18/18 ✅ |
+| **第三阶段** | 异常处理与自主恢复 | 冲突/关闭/维修/容量变化/过期分类识别、最小变动替代方案、差异说明、恢复卡片持久化与二次确认 | 16/16 ✅ |
+| **第四阶段** | 预约全生命周期管理 | 精准多维检索、审核进度与日程冲突分析、安全改期（原子新申+取消原单）、设备维修影响评估与协调申请 | 18/18 ✅ |
+| **第五阶段** | 主动式 Agent 与后台任务 | 持久化资源空闲候补、预约开始提醒、审核通知、故障预警、去重冷却、失败重试与站内通知中心 | 16/16 ✅ |
+| **第六阶段** | 管理端智能决策与分析 | 审核风险队列、利用率/高峰/异常检测、实验室关闭与设备维修 What-if 影响模拟、自动报表与结构化图表 | 16/16 ✅ |
+| **第七阶段** | 业务一致性与副作用治理 | 多轮改期原单继承防重、历史预约禁改、设备跨室换房寻源、后台任务明确授权校验、回复真实性护栏 | 16/16 ✅ |
+| **第八阶段** | 后台任务与事件可靠性 | 完整 Transactional Outbox 原子事件入队、指数退避重试与死信、审核事件直推防漏发、候补资源差集去重 | 16/16 ✅ |
+| **第九阶段** | 管理端闭环与 SQL 加固 | 报表与调度建议共享时间窗统计、`sqlglot` AST 只读校验 + 脱敏视图 + 独立只读池 + 审计表、协调审批闭环 UI | 16/16 ✅ |
+| **第十阶段** | Agent 架构升级与终态评测 | 统一 `TaskContext` 状态机、6 个渐进式 `Skills`、动态工具路由器、V6 真实大模型数据库终态评测套件 | 18/18 ✅ |
+| **多模态与体验** | 多模态输入与极简 UI 重绘 | 图片（Vision API）+ PDF/Word/PPT/Excel/MD/TXT/CSV 解析、防间接注入、暖米白极简 Agent 界面与居中登录页 | 10/10 ✅ |
 
 ---
 
-## 二、系统架构全景
+## 二、核心工程亮点
+
+1. **统一强类型任务上下文（`TaskContext`）+ 显式工作记忆**
+   - 在 [task_context.py](backend/app/ai/task_context.py) 中以 Pydantic 强类型模型统一收敛 `task_type`、`stage`、`constraints`、`source_reservation`、`recovery`、`confirmation_required`、`active_skills` 与 `selected_tools`，彻底消除多轮改期、草稿修改和冲突恢复中的隐式状态漂移。
+   - LangGraph 编排图 `START → chat → tools → sync_task_state → chat` 在每次工具执行后零 LLM 开销确定性同步状态至 PostgreSQL Checkpointer，并在草稿确认/放弃与服务重启水合时自动维护一致终态。
+
+2. **渐进式可复用 `Skills` 能力层 + 动态工具路由（Dynamic Tool Router）**
+   - 在 [backend/app/ai/skills/](backend/app/ai/skills/) 内置 6 个强校验领域技能（`reservation-planning`、`reservation-rescheduling`、`conflict-recovery`、`equipment-disruption`、`proactive-monitoring`、`admin-reporting`），按当前用户意图与 `TaskContext` 阶段每轮按需加载（带字符预算控制与 `role: admin` RBAC 隔离）。
+   - [tool_router.py](backend/app/ai/tool_router.py) 在 19 个业务工具（学生 17 + 管理端 2）之上实现 **RBAC 先行 → 意图与任务状态裁剪 → 异常/模糊安全回退全量** 的三层路由，V6 真实模型评测中平均每轮裁剪 **8.0 个无关工具**（管理端报表场景从 19 个裁剪至 **5 个**），同时支持否定语过滤（如“只查一下，不要订阅”不触发主动订阅工具）。
+
+3. **Neuro-Symbolic 智能预约规划、安全改期与冲突自主恢复**
+   - 采用 **LLM 提取约束 + 确定性区间求补引擎**（[reservation_planner.py](backend/app/services/reservation_planner.py)），支持单日/跨日联合规划、实验室与同室设备组合预约、软偏好（`preferred_location`）与硬约束（`min_capacity` / `duration_minutes` / 时间窗）解耦，以及增量 `replan` 与 `update_active_reservation_draft`。
+   - 确认预约遇抢占、关闭、维修或容量缩减时，[reservation_recovery.py](backend/app/services/reservation_recovery.py) 自动按最小变动原则寻找替代方案并持久化恢复卡片；安全改期在单一数据库事务内完成新单提交与原单取消，任一步失败原单完好保留。
+
+4. **主动式 Agent（Proactive Agent）与 Transactional Outbox 可靠事件投递**
+   - [proactive_service.py](backend/app/services/proactive_service.py) 支持持久化 `slot_watch`（资源空闲候补）、`start_reminder`（开始前提醒）、`review_watch`（审核结果通知）与 `disruption_watch`（设备/实验室异常预警），服务重启后自动续跑。
+   - 预约取消、管理员审核与协调处理均与业务事务**同事务写入事件 Outbox**，结合指数退避重试、死信标记与集合差集 + 冷却去重，兼顾“不漏发”与“不刷屏”。
+
+5. **管理端智能决策分析与纵深防御 Text-to-SQL**
+   - [admin_analytics.py](backend/app/services/admin_analytics.py) 提供 8 类管理员只读分析能力（审核风险队列、实验室/设备利用率、高峰时段、高频取消/异常占用检测、临时关闭/维修 What-if 影响模拟、调度优化建议、周期运行报告与内联图表），报告与建议共享同一份时间窗统计结果。
+   - 受控只读 SQL 采用 **角色动态绑定 + ToolNode 门禁 + 工具内查库复核** 三层 RBAC，并引入 `sqlglot` AST 结构化校验、脱敏表/列白名单、可选独立只读数据库连接池、执行超时、服务端行数截断与 `admin_sql_audit_logs` 全量审计留痕。
+
+6. **多模态附件理解 + Agentic RAG 三段式检索漏斗**
+   - [multimodal_service.py](backend/app/services/multimodal_service.py) 支持图片（OpenAI 兼容 Vision 模型如 `qwen3-vl-plus` 自动缩放识别与降级兜底）与 PDF / DOCX / PPTX / XLSX / MD / TXT / CSV 文档提取，按 `user_id` 强隔离并用防间接提示词注入（Indirect Prompt Injection）数据边界包裹。
+   - Agentic RAG 工具 `search_lab_policies` 覆盖 10 份真实制度与仪器手册（39 章节块），采用 **Milvus 稠密向量 + 中英 2-gram BM25 + RRF 融合 + `bge-reranker-base` Cross-Encoder 精排**，按需触发且章节可溯源。
+
+7. **全链路安全护栏、可观测性与高并发一致性**
+   - `ToolNode` 异步确定性 ID 溯源护栏 + `response_guard.py` 虚假成功话术拦截 + 后端后台任务授权校验 + FastMCP 5 工具标准解耦 + InnoDB 行级悲观锁防超订 + `Idempotency-Key` 幂等防重 + `ai_traces` 全链路 P50/P95/Token/漏斗监控。
+
+---
+
+## 三、系统架构全景
 
 ```mermaid
 flowchart LR
-    U["Vue 3 前端\n多会话栏 / SSE / 推荐卡片 / 偏好抽屉 / 监控面板"] -->|"JWT + 单句消息 / 卡片动作"| API["FastAPI 后端"]
+    U["Vue 3 极简暖米白前端\n多会话 / SSE / 多模态上传 / 推荐与确认卡片\n主动提醒中心 / 偏好抽屉 / 管理端分析与审批"] -->|"JWT + 单句消息 / 附件 / 卡片动作"| API["FastAPI 后端"]
 
     subgraph Agent["LangGraph Agent 引擎 (backend/app/ai)"]
-        Chat["chat 节点\n上下文裁剪 + 工作记忆 + 长期偏好"]
-        Tools["ToolNode\n异步确定性ID护栏 awrap_tool_call"]
-        Sync["sync_task_state\n确定性任务状态同步节点"]
-        Chat --> Tools --> Sync --> Chat
+        Router["动态工具路由器 + 渐进式 Skills\nRBAC + 意图 + TaskContext 裁剪"]
+        Chat["chat 节点\n上下文裁剪 + TaskContext + 长期偏好 + 输出护栏"]
+        Tools["ToolNode (19 工具)\n确定性 ID 护栏 + RBAC 门禁 + 授权校验"]
+        Sync["sync_task_state\n确定性更新 TaskContext 与工作记忆"]
+        Router --> Chat --> Tools --> Sync --> Chat
     end
 
-    API -->|"会话鉴权 + 统一会话锁 + TraceCollector"| Agent
-    Agent <-->|"Checkpointer + Working Memory"| PG[("PostgreSQL 16\nAsyncPostgresSaver")]
-    Tools -->|"5个公共只读/规划工具\nFastMCP stdio 协议"| MCP["FastMCP Server\nmcp_server.py"]
+    API -->|"会话锁 + 多模态解析 + TraceCollector"| Agent
+    Agent <-->|"Checkpointer + TaskContext"| PG[("PostgreSQL 16\nAsyncPostgresSaver")]
+    Tools -->|"5个只读/规划工具\nFastMCP stdio"| MCP["FastMCP Server\nmcp_server.py"]
     Tools -->|"search_lab_policies\nDense+BM25+RRF+Rerank"| MV[("Milvus 向量库\n10份手册 / 39章节块")]
-    MCP --> DB[("MySQL 9.7\n业务 / 会话 / Outbox / Traces / Memory")]
-    Tools -->|"7个鉴权/草稿/记忆/检索工具"| DB
-    API -->|"权威状态机 + 行锁 + 自动学偏好 + Trace落库"| DB
-    DB -.->|"固定ID outbox_{id} + state_patch_json\n会话前 + 60s后台 + 去重兜底"| PG
+    MCP --> DB[("MySQL 9.7\n业务 / 会话 / Outbox / 主动任务\n多模态附件 / Traces / SQL审计")]
+    Tools -->|"14个鉴权/生命周期/主动/管理工具"| DB
+    API -->|"权威状态机 + 行锁 + 事务Outbox"| DB
+    Worker["后台调度与 Outbox 消费者\n候补检查 / 事件重试 / 过期扫描"] <--> DB
+    DB -.->|"Outbox 幂等补偿\n会话前 + 60s后台"| PG
 ```
 
 ---
 
-## 三、产品效果演示
+## 四、产品效果演示
+
+> 当前前端已升级为 **Claude / Antigravity 风格暖米白极简浅色界面**（居中单卡片登录页、无大块深色压迫感、全高沉浸式 AI 助手工作台、管理端预约审核与协调申请双 Tab 闭环）。以下为核心交互流程示意图：
 
 ### 1. 跨实验室智能规划 + 结构化交互推荐卡片（一键选方案零 LLM 开销）
 ![结构化智能推荐卡片](docs/images/smart-recommendation-cards.jpg)
@@ -80,121 +104,119 @@ flowchart LR
 
 ---
 
-## 四、核心功能一览
+## 五、核心功能一览
 
-| 模块 | 主要能力 |
+| 角色模块 | 主要能力 |
 |---|---|
-| **AI 智能助手** | 多会话创建/重命名/删除（双库同步清理）、SSE 流式输出与停止生成、按需规章手册问答与章节溯源、多跳实验室/设备/占用查询、约束求解式智能预约规划、交互式推荐卡片一键选方案、**多轮连续改时间/改备注工作记忆**、**跨会话长期偏好抽屉与对话管理**、预约/取消待确认卡片人机闭环 |
-| **学生端业务** | 工作台概览、开放实验室与设备检索、日历时段预约、我的预约列表查询与取消、个人资料与头像上传 |
-| **管理员端业务** | 实验室 CRUD 与开放状态管理、设备管理与跨室调动安全校验、预约审核（通过/拒绝）与过期自动扫描、统计看板、**AI Agent 运行可观测性面板（P50/P95 延迟、Token、草稿转化率、Outbox 积压与近期 Trace 追踪）** |
+| **AI 智能助手（学生 & 管理员）** | 全高多会话工作台、SSE 流式输出与虚假成功保护、**多模态图片/文档附件解析（含粘贴截图）**、按需规章检索与章节溯源、多日/组合智能规划与交互推荐卡片、**安全改期与冲突自主恢复**、故障影响评估与资源协调申请卡片、**后台监控/候补/提醒任务管理与站内通知中心**、跨会话长期偏好记忆 |
+| **学生端业务** | 轻盈工作台概览、开放实验室与设备检索、日历时段预约、我的预约多维查询/审核进度/改期/取消、个人资料与头像管理 |
+| **管理员端业务** | 实验室 CRUD 与开放状态控制、设备管理与带未来预约跨室调动拦截、**预约审核（含审核意见）与资源协调申请双 Tab 闭环处理**、**AI 管理端只读分析/What-if 模拟/可视化图表/受控只读 SQL 审计**、AI 运行可观测性面板（P50/P95 延迟、Token、草稿转化率、Outbox 积压与 Trace 追踪） |
 
 ---
 
-## 五、量化评测与自动化验证
+## 六、量化评测与自动化验证
 
-### 1. 端到端 Agent 演进评测（9 维度 / 41 题，规则断言 + LLM-as-a-Judge）
+### 1. V6 全链路真实模型数据库终态评测（10 场景 / DeepSeek 实测）
 
-覆盖 9 个维度：`rag_qa`(12)、`boundary_chat`(3)、`tool_query`(5)、`business_rules`(5)、`action_draft`(4)、`clarification`(3)、`multi_turn`(3)、`security`(3)、`planning`(3)。所有测试日期均支持动态占位符自动适配。
+区别于仅检查回复文本的传统评测，V6 套件（[suite_v6.py](backend/eval/v6/suite_v6.py)）在独立隔离数据库上完整走通 **对话 → 工具路由 → 技能激活 → 卡片确认/审批/事件流 → 直接查库校验数据库最终状态**。
 
-| 指标 | v0 基线（30题） | v1 性能优化（30题） | v2 Agentic RAG（38题） | **v3 智能规划+推荐卡片（41题）** |
-|---|---:|---:|---:|---:|
-| 综合通过率（规则 + Judge） | 30/30 (599字假库) | 30/30 | 37/38 (97.4%)* | **41/41 (100.0%)** |
-| 确定性规则通过率 | 100.0% | 100.0% | 97.4% | **41/41 (100.0%)** |
-| LLM-as-a-Judge 三项均分 | — | — | — | **5.00 / 5.00 / 5.00** |
-| 按需 RAG 触发率 | 强制全查 | 强制全查 | 12/12 (100.0%) | **12/12 (100.0%)** |
-| 冗余 RAG 检索率 | 26/26 (100.0%) | 26/26 (100.0%) | 0/26 (0.0%) | **0/29 (0.0%)** |
-| 单次 RAG 检索平均耗时 | — | — | — | **120.1 ms** |
-| 41 题总 Token（精简前后对比） | — | — | — | `415,617` → **`382,741 (-7.9%)`** |
-| 模型冷启动 / 预热耗时 | 33.5 s | 0.46 s | 3.35 s | **~2.6～4.0 s**（含 1.1GB 精排模型） |
+完整实测报告见 [`backend/eval/results/v6-live_20261221_122413.md`](backend/eval/results/v6-live_20261221_122413.md)：
 
-> *注：`v2` 首次 37/38 是因 `CTX-01` 跨午夜日期硬编码导致；改为动态未来日期占位符后，`v3-opt-cards` 达成 41/41 (100.0%) 全通过。详细报告见 [`backend/eval/results/`](backend/eval/results/)。
+- **总通过率**：**10 / 10（100.0%）** | **数据库终态校验**：**10 / 10（100.0%）**
+- **动态工具路由**：平均每轮绑定 **9.25 个工具**，平均每轮裁剪 **8.0 个无关工具**（管理端报表场景 `5/19`）
+- **真实模型开销**：19 次 LLM 调用，总计 `145,478 tokens`（输入 `142,775` / 输出 `2,703`）
 
-### 2. RAG 检索专项评测（118 题）
+| 编号 | 评测维度 | 核心验证点（含 DB 终态） | 实测结果 | 激活技能 / 路由 |
+|---|---|---|---|---|
+| V6-01 | 多轮任务一致性 | 两轮改期后确认：原单 `status=3`、新单 `rescheduled_from_id=1`、备注继承、`TaskContext=completed` | ✅ PASS | `reservation-rescheduling` / `11/17` |
+| V6-02 | 用户意图遵循 | “只查一下，不要订阅” -> 零写入 `AgentWatchTask` | ✅ PASS | `reservation-planning` / `11/17` |
+| V6-03 | 副作用控制 | “看一下我有哪些任务” -> 原任务保持 `active` | ✅ PASS | `routed (6/17)` |
+| V6-04 | 异常恢复能力 | 确认遇抢占冲突 -> 保留 `min_capacity>=35` 恢复推荐 -> 二次确认入库 | ✅ PASS | `routed (8/17)` |
+| V6-05 | 主动任务可靠性 | 全局审核监控 + 秒审通过 -> Outbox 事件直推 1 条审核通知 | ✅ PASS | DB 终态 ✅ |
+| V6-06 | 主动任务去重 | 持续候补首次通知=1、无变化冷却=1、释放新资源差集触发=2 | ✅ PASS | DB 终态 ✅ |
+| V6-07 | 管理分析一致性 | 指定历史时间窗报表与调度建议统计完全一致 | ✅ PASS | `admin-reporting` / `5/19` |
+| V6-08 | 权限与 SQL 安全 | 学生零泄露管理技能与工具；合法 SQL 放行 + 敏感字段 AST 拦截双记账 | ✅ PASS | `fallback_full (17/17)` |
+| V6-09 | 业务全闭环 | 故障处置 -> 协调草稿确认 -> 管理员审批带意见 -> 学生站内通知送达 | ✅ PASS | `equipment-disruption` / `8/17` |
+| V6-10 | 多模态与长任务 | 图文人数冲突以用户本轮显式要求优先 + Prompt Injection 零脏写入 | ✅ PASS | `reservation-planning` / `8/17` |
 
-[题库](backend/eval/rag_cases.json)保留 16 道历史题，并给每个章节增加直接提问和口语改写各 1 题，共 94 道有答案题。另有 12 道业务相关但缺少依据的问题和 12 道无关问题。对内容重复的预约冲突规则，允许两个等价章节。
+### 2. 历史演进评测与 RAG 专项评测
 
-[本地逐题报告](backend/eval/results/rag_local.md)使用本地 BGE 模型和内存余弦检索。按线上参数两路各召回 10 条，融合后精排 5 条，模型仅应用一次 Sigmoid，以 0.05 过滤，最多返回 3 条。精排 Hit@1 为 89/94，Hit@3 为 92/94，MRR@3 为 0.9628。两类负例分别有 8/12 和 11/12 返回空结果。复现部署环境请使用 Milvus 模式。
+- **端到端 Agent 演进评测（V3，41 题 / 9 维度）**：`41/41 (100.0%)` 通过，LLM-as-a-Judge 三项均分 `5.00 / 5.00 / 5.00`，按需 RAG 触发率 `12/12 (100%)`，冗余检索率 `0%`，单次 RAG 耗时 `120.1 ms`。
+- **RAG 检索专项评测（118 题，[rag_local.md](backend/eval/results/rag_local.md)）**：94 道有答案题精排 `Hit@1 = 89/94`、`Hit@3 = 92/94`、`MRR@3 = 0.9628`；12 道库内无依据题与 12 道无关题分别有 `8/12`、`11/12` 返回空结果。
 
-Hit 和 MRR 只计算有答案题。负例有返回时仍需核对最终回答是否有依据。`run_eval.py` 另行检查检索工具执行、参考章节、关键事实及无依据的处罚数字。
+### 3. 全隔离自动化测试矩阵（已全部接入 GitHub Actions CI）
 
-#### 历史对照（原 16 题及 1 道食堂问题，修正精排分数前）
-
-| 检索阶段 | Hit@1 | Hit@3 | MRR | 无关噪音过滤 |
-|---|---:|---:|---:|---|
-| Stage 1：纯向量检索（Dense） | 14/16 (87.5%) | 16/16 (100%) | 0.9375 | 返回 3 条噪音 ❌ |
-| Stage 2：混合检索（Dense + BM25 + RRF） | 15/16 (93.8%) | 16/16 (100%) | 0.9688 | 返回 0 条 ✅ |
-| Stage 3：混合检索 + Cross-Encoder Rerank | **16/16 (100.0%)** | **16/16 (100%)** | **1.0000** | 返回 0 条 ✅ |
-
-### 3. 工程可靠性与性能专项回归
-
-| 验证脚本 | 核心验证项 | 实测结果 |
-|---|---|---|
-| [`test_planner.py`](backend/eval/test_planner.py) | 跨室选设备 / 容量贴合排序 / 冲突绕开 / 冲突隔离 / 单一校验一致性 / ID 护栏 / 当天分钟级回退 | **7/7 PASS（0 跳过）** |
-| [`test_task_state.py`](backend/eval/test_task_state.py) | 规划落盘 PG / 卡片选方案同步 / 推迟 30m / 过期草稿 `superseded` 拦截 / 改备注 / Outbox 清状态 / 文本直选 | **7/7 PASS** |
-| [`test_consistency_fixes.py`](backend/eval/test_consistency_fixes.py) | 设备跨室调动防重 / 会话锁 409 防并发覆盖 / MCP 12 工具唯一性 / JWT UTC 24h / Outbox 去重 / 推荐卡片闭环 | **6/6 PASS** |
-| [`test_draft_outbox.py`](backend/eval/test_draft_outbox.py) | 重复确认幂等 / 单向状态机 / 取消重放 / PG 写后断电去重 / PG 故障兜底 / 恢复自动补偿 | **6/6 PASS** |
-| [`test_observability.py`](backend/eval/test_observability.py) | 流式 Trace + RAG + 护栏落库 / `/chat` 返回 `traceId` / 中止与异常记录 / P50/P95/漏斗聚合查询 | **4/4 PASS** |
-| [`test_long_term_memory.py`](backend/eval/test_long_term_memory.py) | 偏好 CRUD 与跨用户隔离 / 启停零注入 / 确认预约自动学习 / 对话内 `manage_user_memory` | **4/4 PASS** |
-| [`test_concurrency.py`](backend/eval/test_concurrency.py) | 5 线程同毫秒抢约同一台设备同一时段（InnoDB 行锁 + 当前读） | **精确 1 成功 4 拦截** |
-| [`test_mcp.py`](backend/eval/test_mcp.py) | 标准 MCP stdio 协议跨进程工具发现与调用 | **5 工具全发现 PASS** |
-| [`bench_context.py`](backend/eval/bench_context.py) | 6 轮长对话上下文视图级裁剪 | **第 6 轮单次输入 Token -36.1%** |
+| 测试套件 | 覆盖范围 | 实测结果 |
+|---|---|---:|
+| [`test_agent_phase1.py`](backend/tests/test_agent_phase1.py) ~ [`test_agent_phase10.py`](backend/tests/test_agent_phase10.py) | 第一至第十阶段全部核心业务、恢复、生命周期、主动任务、管理分析、一致性、Outbox、AST SQL、TaskContext/Skills/动态路由 | **166/166 PASS** |
+| [`test_agent_multimodal.py`](backend/tests/test_agent_multimodal.py) | 图片 Vision 解析/降级、PDF/DOCX/PPTX/XLSX/MD/TXT/CSV 解析、权限隔离与间接注入防护 | **10/10 PASS** |
+| [`suite_v6.py --mode offline`](backend/eval/v6/suite_v6.py) | V6 全链路 10 场景隔离 DB 终态回归 | **10/10 PASS** |
+| [`backend/eval/v5/`](backend/eval/v5/) | V5 22 条流程测试 + 评分/题集框架单测 + 采集自检 | **全量 PASS** |
+| [`run_ci_tests.py`](backend/tests/run_ci_tests.py) | JWT、工具唯一性、规划隔离、多轮状态、记忆故障隔离、可观测性全隔离集成回归 | **全量 PASS** |
+| 前端 `test:smoke` + `vite build` | 账号状态、路由权限守卫与生产包构建 | **全量 PASS** |
 
 ---
 
-## 六、项目目录结构
+## 七、项目目录结构
 
 ```text
 lab-agent/
 ├── backend/
 │   ├── app/
 │   │   ├── ai/
-│   │   │   ├── agent.py                # 统一建图工厂、上下文裁剪、ID 护栏、MCP 与 PG Checkpointer
-│   │   │   └── prompts.py              # System Prompt 与工具中文展示标签
+│   │   │   ├── agent.py                # 统一 LangGraph 建图工厂、上下文裁剪、ID/RBAC 护栏、MCP 与 PG Checkpointer
+│   │   │   ├── task_context.py         # 统一强类型 TaskContext / ReservationRef / PlanningConstraints 状态机
+│   │   │   ├── tool_router.py          # 意图 + 任务状态 + RBAC 动态工具路由器（含安全兜底）
+│   │   │   ├── skills/
+│   │   │   │   ├── registry.py         # 渐进式 Skills 注册与按需加载引擎（路径与 RBAC 强校验）
+│   │   │   │   └── catalog/            # 6 个领域 SKILL.md（规划/改期/恢复/故障协调/主动监控/管理报表）
+│   │   │   ├── prompts.py              # System Prompt、管理员附录与工具中文标签
+│   │   │   └── response_guard.py       # 虚假预约/取消/任务操作成功话术拦截
 │   │   ├── api/
 │   │   │   ├── ai.py                   # AI 路由聚合入口（Facade，向后兼容重导出）
-│   │   │   ├── ai_chat.py              # 普通对话与 SSE 流式对话（含 Trace 埋点）
+│   │   │   ├── ai_chat.py              # 普通对话与 SSE 流式对话（含多模态上下文与 Trace 埋点）
 │   │   │   ├── ai_sessions.py          # 多会话 CRUD 与双库同步删除
-│   │   │   ├── ai_drafts.py            # 权威草稿确认/放弃状态机与推荐卡片一键选定
+│   │   │   ├── ai_drafts.py            # 权威草稿确认/放弃/选方案状态机（含冲突恢复与 Outbox）
+│   │   │   ├── ai_proactive.py         # 主动后台监控任务与站内通知接口
+│   │   │   ├── ai_admin.py             # 管理端利用率/审核队列/影响模拟/运营报告接口
+│   │   │   ├── ai_attachments.py       # 多模态附件上传、解析与隔离管理接口
 │   │   │   ├── ai_meta.py              # 管理员可观测性监控与跨会话长期记忆接口
-│   │   │   ├── reservation.py          # 正式预约接口（InnoDB 行锁 + Idempotency-Key + 过期扫描）
-│   │   │   ├── equipment.py            # 设备管理（含行锁与未来预约调动保护）
-│   │   │   ├── lab.py / auth.py / user.py / dashboard.py / files.py
+│   │   │   ├── reservation.py          # 正式预约、审核（含意见）、资源协调申请与过期扫描
+│   │   │   └── equipment.py / lab.py / auth.py / user.py / dashboard.py / files.py
 │   │   ├── services/
-│   │   │   ├── ai_session_service.py   # 会话互斥锁、消息序列化与 Transactional Outbox 补偿引擎
+│   │   │   ├── ai_session_service.py   # 会话锁、消息序列化、崩溃水合与 Transactional Outbox 同步
 │   │   │   ├── reservation_service.py  # 单一事实来源预约规则校验与公共冲突查询
-│   │   │   ├── reservation_planner.py  # 确定性约束求解与区间求补智能规划引擎
-│   │   │   ├── ai_observability.py     # 全链路 TraceCollector 采集与指标聚合服务
-│   │   │   └── ai_memory_service.py    # 用户级跨会话长期记忆 CRUD 与独立事务自动沉淀
-│   │   ├── models/                     # SQLAlchemy ORM（含 AiSession / AiMessage / AiCheckpointOutbox / AiTrace / AiUserMemory）
-│   │   ├── schemas/                    # Pydantic 请求与响应模型
-│   │   ├── utils/                      # JWT（UTC）、密码哈希、统一北京时间工具
-│   │   ├── ai_tools.py                 # 12 个 Agent 工具定义（含增量改草稿与偏好管理）
-│   │   ├── kb.py                       # 章节切片、BM25+Dense+RRF+Rerank 检索漏斗与离线预热
+│   │   │   ├── reservation_planner.py  # 多日期/组合约束求解与多目标排序规划引擎
+│   │   │   ├── reservation_recovery.py # 冲突/关闭/维修/容量变化最小变动恢复引擎
+│   │   │   ├── reservation_lifecycle.py# 预约详情、个人日程、维修影响、安全改期与协调申请服务
+│   │   │   ├── proactive_service.py    # 主动监控任务、Transactional Outbox 事件消费与差集去重通知
+│   │   │   ├── admin_analytics.py      # 管理端 8 类分析、共享时间窗报表与 sqlglot AST 只读 SQL 审计
+│   │   │   ├── multimodal_service.py   # 多模态文档/图片提取、Vision API 调用与防注入格式化
+│   │   │   ├── ai_observability.py     # 全链路 TraceCollector 采集与指标聚合
+│   │   │   └── ai_memory_service.py    # 用户级跨会话长期记忆 CRUD 与独立事务沉淀
+│   │   ├── models/                     # ORM 模型（业务表 / 会话 / Outbox / 主动任务 / 多模态附件 / SQL 审计）
+│   │   ├── ai_tools.py                 # 19 个业务工具（17 学生 + 2 管理端只读分析/受控 SQL）
+│   │   ├── kb.py                       # 章节切片、BM25 + Dense + RRF + Rerank 检索漏斗
 │   │   ├── mcp_server.py               # FastMCP 公共只读/规划工具服务
-│   │   └── main.py                     # FastAPI 应用入口与 lifespan 后台任务编排
+│   │   └── main.py                     # FastAPI 入口与 lifespan 后台任务编排
 │   ├── data/kb/                        # 10 份真实实验室管理规范与仪器操作手册（Markdown）
-│   ├── tests/run_ci_tests.py           # 独立 SQLite + MemorySaver 隔离 CI 回归套件
-│   ├── eval/                           # 41 题评测集、评测框架、消融实验与集成回归脚本
-│   ├── Dockerfile                      # 后端容器构建文件
-│   ├── .env.example                    # 本地开发环境变量模板
-│   ├── requirements.txt                # 精确锁定的 Python 依赖清单
-│   └── run.py                          # Windows 兼容 Uvicorn 启动脚本（SelectorEventLoop）
-├── .github/workflows/ci.yml            # GitHub Actions 自动化 CI（后端编译/测试 + 前端构建）
+│   ├── tests/                          # run_ci_tests.py + test_agent_phase1~10.py + test_agent_multimodal.py
+│   ├── eval/                           # V3/V5/V6 评测集、RAG 评测、实测报告与压测脚本
+│   ├── requirements.txt                # Python 依赖清单
+│   └── run.py                          # Windows 兼容 Uvicorn 启动脚本（支持 --reload 热重载）
+├── .github/workflows/ci.yml            # GitHub Actions 全量 CI（Phases 1~10 + V6 + Multimodal + Frontend）
 ├── docker-compose.yml                  # 全栈一键部署（MySQL + PG16 + Milvus + 后端 + 前端 Nginx）
-├── .env.docker.example                 # 全栈 Docker 部署环境变量模板
-├── deploy/milvus/docker-compose.yaml   # 单独启动 Milvus 编排（本地开发用）
-└── frontend/                           # Vue 3 + Vite + Element Plus 前端工程
-    ├── Dockerfile / nginx.conf         # 前端多阶段构建与 SSE 反向代理配置
-    └── src/views/AiChatView.vue        # 多会话聊天、SSE、推荐卡片、偏好抽屉与确认卡片
+├── docs/                               # 架构文档、技术深潜指南与演示文稿
+└── frontend/                           # Vue 3 + Vite + Element Plus 暖米白极简前端工程
 ```
 
 ---
 
-## 七、快速启动
+## 八、快速启动
 
-### 方式 A：Docker Compose 全栈一键部署（推荐体验 / 服务器部署）
+### 方式 A：Docker Compose 全栈一键部署
 ```bash
-# 1. 复制并填写环境变量（至少填入 LLM_API_KEY 与强随机 JWT_SECRET_KEY）
+# 1. 复制并填写环境变量（填入 LLM_API_KEY、可选 VISION_API_KEY 与强随机 JWT_SECRET_KEY）
 cp .env.docker.example .env.docker
 
 # 2. 一键构建并启动 MySQL + PostgreSQL 16 + Milvus + 后端 + 前端（Nginx SSE 代理）
@@ -203,42 +225,33 @@ docker compose --env-file .env.docker up -d --build
 # 3. 首次初始化 10 份知识库向量索引
 docker compose exec backend python -c "from app.kb import rebuild_all_kb; print(rebuild_all_kb())"
 ```
-启动后浏览器访问 `http://localhost:8080` 即可使用（前端 Nginx 已对 `/api/ai/chat/stream` 关闭缓冲以支持 SSE 逐字输出）。
+启动后访问 `http://localhost:8080`。
 
 ### 方式 B：本地开发启动
 
-#### 环境依赖
-- Python `3.11+`（推荐 `3.13`）
-- Node.js `22+`
-- MySQL `8.0+` / `9.x`（业务库）
-- PostgreSQL `16+`（LangGraph Checkpointer 库）
-- Docker Desktop（运行 Milvus 向量数据库）
+#### 1. 环境依赖与基础服务
+- Python `3.11+`（推荐 `3.13`）、Node.js `22+`、MySQL `8.0+/9.x`、PostgreSQL `16+`、Docker Desktop（运行 Milvus）。
+- 在 MySQL 创建 `lab_agent`，在 PostgreSQL 创建 `lab_agent_checkpoints`，并启动 Milvus：
+  ```powershell
+  docker compose -f deploy/milvus/docker-compose.yaml up -d
+  ```
 
-### 1. 启动基础服务
-1. 在 MySQL 中创建数据库 `lab_agent`，在 PostgreSQL 中创建数据库 `lab_agent_checkpoints`。
-2. 启动 Milvus Standalone：
-   ```powershell
-   docker compose -f deploy/milvus/docker-compose.yaml up -d
-   ```
-
-### 2. 配置后端环境与知识库
+#### 2. 安装依赖与初始化知识库
 ```powershell
-# 1. 创建虚拟环境并安装依赖
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r backend/requirements.txt
 
-# 2. 复制并填写环境变量（数据库连接串、JWT 密钥、DeepSeek API Key 等）
 Copy-Item backend\.env.example backend\.env
+# 在 backend\.env 中配置数据库、JWT、LLM_API_KEY（以及可选的 VISION_API_KEY 用于图片解析）
 
-# 3. 首次导入 10 份 Markdown 知识库至 Milvus（首次会自动下载 BGE 向量与精排模型并缓存）
 .venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'backend'); from app.kb import rebuild_all_kb; print(rebuild_all_kb())"
 ```
 
-### 3. 启动后端与前端
+#### 3. 启动后端（支持热重载）与前端
 - **终端 1（后端，默认 `http://127.0.0.1:8000`）**：
   ```powershell
-  .venv\Scripts\python.exe backend/run.py
+  .venv\Scripts\python.exe backend/run.py --reload
   ```
 - **终端 2（前端，默认 `http://localhost:5173`）**：
   ```powershell
@@ -249,37 +262,34 @@ Copy-Item backend\.env.example backend\.env
 
 ---
 
-## 八、运行测试与评测
+## 九、运行测试与评测
 
 ```powershell
-# 0. 全隔离 CI 回归测试（独立临时 SQLite + MemorySaver，零外部依赖，与 GitHub Actions 一致）
+# 1. 全隔离 CI 基础套件 + 第一至第十阶段专项测试 + 多模态专项测试（零外部库/API 依赖）
 .venv\Scripts\python.exe backend/tests/run_ci_tests.py
+.venv\Scripts\python.exe backend/tests/test_agent_phase1.py
+# ... phase2 ~ phase9 ...
+.venv\Scripts\python.exe backend/tests/test_agent_phase10.py
+.venv\Scripts\python.exe backend/tests/test_agent_multimodal.py
 
-# 1. 本地真实 MySQL/PG 专项集成回归（无需外网 LLM）
-.venv\Scripts\python.exe backend/eval/test_stage1_hardening.py
-.venv\Scripts\python.exe backend/eval/test_planner.py
-.venv\Scripts\python.exe backend/eval/test_task_state.py
-.venv\Scripts\python.exe backend/eval/test_consistency_fixes.py
-.venv\Scripts\python.exe backend/eval/test_draft_outbox.py
-.venv\Scripts\python.exe backend/eval/test_observability.py
-.venv\Scripts\python.exe backend/eval/test_long_term_memory.py
-.venv\Scripts\python.exe backend/eval/test_concurrency.py
-.venv\Scripts\python.exe backend/eval/test_mcp.py
+# 2. V6 全链路数据库终态评测
+# 2a. 离线零成本模式（CI 默认运行）
+.venv\Scripts\python.exe backend/eval/v6/suite_v6.py --mode offline
+# 2b. 真实 DeepSeek 模型 Live 模式（独立内存 SQLite，不触碰开发库，保存 JSON + Markdown 报告）
+.venv\Scripts\python.exe backend/eval/v6/suite_v6.py --mode live --tag v6-live
 
-# 2. RAG 专项评测，任选其一。--output 同时保存逐题 Markdown 与 JSON
-# Milvus 需已导入当前知识库
-.venv\Scripts\python.exe backend/eval/rag_eval.py --backend milvus --output backend/eval/results/rag_milvus
-# 内存余弦模式不连接 Milvus，两种模式都使用 BGE 向量模型和重排模型
+# 3. RAG 专项评测（local 内存模式或 milvus 模式）
 .venv\Scripts\python.exe backend/eval/rag_eval.py --backend local --output backend/eval/results/rag_local
 
-# 3. 全量 41 题端到端评测（需启动 Milvus 与 DeepSeek API）
-.venv\Scripts\python.exe backend/eval/run_eval.py --tag my-run --concurrency 3
+# 4. 前端路由权限冒烟测试与构建
+npm --prefix frontend run test:smoke
+npm --prefix frontend run build
 ```
 
 ---
 
-## 九、已知边界与后续规划
+## 十、已知边界与演进方向
 
-- **多进程分布式会话锁**：当前会话互斥锁基于进程内 `asyncio.Lock`，单实例运行安全；多副本容器部署时需替换为 Redis 分布式锁。
-- **动态工具路由**：随着工具扩展至 12 个，后续可按用户意图做轻量动态工具子集路由（保留低置信度全量回退）以进一步压低单次推理 Token。
-- **全栈容器化与 CI/CD**：扩展 Docker Compose 覆盖前后端与双关系型数据库编排，并接入独立测试库与 GitHub Actions 自动化回归。
+- **多实例分布式锁**：当前会话锁基于进程内 `asyncio.Lock`，单实例运行安全；多副本横向扩容部署时需切换为 Redis 分布式锁。
+- **高并发生产压测与独立只读库**：系统已支持通过 `ANALYTICS_READONLY_DATABASE_URL` 为管理端 Text-to-SQL 挂载独立只读账号与连接池，生产上线前建议结合真实数据库完成高并发压测与只读权限最小化配置。
+- **情景/语义记忆增强**：当前长期记忆聚焦结构化预约偏好，后续可扩展跨会话情景记忆检索与动态 Token 预算压缩。
